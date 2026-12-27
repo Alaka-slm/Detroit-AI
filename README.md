@@ -28,6 +28,9 @@
 | 8B1 | 存档保护与真实视觉只读适配 | ✅ 存档快照核验，真实暂停菜单捕获与 OCR（[报告](PHASE_8B1_REPORT.md) · [存档保护](SAVE_BACKUP_REPORT.md) · [视觉接口](REAL_VISION_INTERFACE.md)） |
 | 8B2 | 真实菜单控制与设置检查 | ✅ 游戏识别虚拟 Xbox，方向键 / 摇杆 / A / B 菜单操作验证（[报告](PHASE_8B2_REPORT.md) · [手柄配置](GAME_CONTROLLER_PROFILE.md) · [游戏设置](GAME_SETTINGS_REPORT.md)） |
 | 8B3 | 正式游玩前最终准备 | ✅ 准备面板、隔离配置、资源与暂停策略（[报告](PHASE_8B3_REPORT.md) · [就绪检查](FINAL_READINESS_REPORT.md) · [启动说明](FORMAL_START_GUIDE.md)） |
+| 8B4 | 录像与发布准备 | ✅ OBS 本地录像在真实主菜单验证：1080p30、NVENC、三轨音频路由、30 分钟自动分段、无损转 MP4（[报告](PHASE_8B4_REPORT.md)） |
+| 8B5 | 开播前录制复核 | ✅ Vivian 独立播放进程与 OBS 联测，主菜单 + 录像 + 语音 + OCR 同时运行 32 秒（CPU 平均 14%、GPU 平均 69%）；游戏对白与配乐无法分轨（[报告](PHASE_8B5_REPORT.md)） |
+| 8B6 | 最终开播验收 | ✅ 专用 OBS 手动配置完成，Vivian 新解说在真实主菜单播完；订阅额度保护未放行，正式开场白待生成（[报告](FINAL_LAUNCH_REPORT.md)） |
 | 9 | 正式首次游玩：受监督观察 → 逐项接入实机控制 | ⏸ 等待指令 |
 
 完整规划见 [PROJECT_PLAN.md](PROJECT_PLAN.md)。
@@ -50,10 +53,10 @@ navigation/     自主导航：视觉闭环、镜头重定位、拓扑记忆、�
 navlab/         原创导航模拟环境与评测
 commentary/     长期记忆（SQLite）、实时中文解说队列、对白避让、Vivian 语音播放
 tts_lab/        本地 TTS 试听、调参与性能测试
-play/           第八阶段主程序：原创模拟场景、正式游玩策略、检查点、控制租约
+play/           第八阶段主程序：原创模拟场景、正式游玩策略、检查点、控制租约、OBS 录制
 adapt/          真实游戏只读适配：存档核验、菜单、暂停检测、人物跟踪、标注面板
 test_*.py       各模块自动化测试
-Launch-*.cmd    一键启动：8A 模拟面板 / 8B1 标注面板 / 正式游玩控制台
+Launch-*.cmd    一键启动：8A 模拟面板 / 8B1 标注面板 / 正式游玩控制台 / 专用 OBS
 *_INTERFACE.md  各模块接口说明；PHASE_*_REPORT.md 为各阶段验收报告
 ```
 
@@ -75,7 +78,7 @@ python -m venv .venv
 
 在面板中点「手动启用」，再点「运行组合演示」。按 **F12** 或点「停止」随时锁定输出。
 
-观看原创场景的自主游玩演示：双击 `Launch-8A.cmd`，默认使用本地模拟决策（不消耗订阅额度），点「启动自主游玩」。正式游玩控制台为 `Launch-Formal.cmd`，使用前请先阅读 [FORMAL_START_GUIDE.md](FORMAL_START_GUIDE.md)。
+观看原创场景的自主游玩演示：双击 `Launch-8A.cmd`，默认使用本地模拟决策（不消耗订阅额度），点「启动自主游玩」。正式游玩控制台为 `Launch-Formal.cmd`，使用前请先阅读 [FORMAL_START_GUIDE.md](FORMAL_START_GUIDE.md)。录像用 `Launch-OBS.cmd` 打开项目专用的便携 OBS 配置（只采集游戏窗口和 Vivian 语音，不含桌面、麦克风、摄像头），在 OBS 里手动开始 / 停止录制，自主游玩程序不会控制 OBS。
 
 `xbox` 模式需要先单独安装 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)（系统级驱动，安装、卸载与影响说明见 [PHASE_3_REPORT.md](PHASE_3_REPORT.md)），并用 `controller/prepare_vgamepad.py` 部署校验过的 vgamepad 运行库（它不在 `requirements.txt` 中）。
 
