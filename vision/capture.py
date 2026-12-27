@@ -92,8 +92,7 @@ class Source:
     def __enter__(self):
         if not self.valid():
             raise RuntimeError("target changed")
-        capture = WindowsCapture(window_hwnd=self.hwnd, cursor_capture=False,
-                                 minimum_update_interval=33, secondary_window=False)
+        capture = WindowsCapture(window_hwnd=self.hwnd, cursor_capture=False)
 
         @capture.event
         def on_frame_arrived(frame, capture_control):
