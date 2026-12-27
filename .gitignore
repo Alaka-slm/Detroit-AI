@@ -13,3 +13,8 @@ phase7-results/
 phase7-models/
 .venv-tts/
 phase7-tts-results/
+phase8-results/
+/private-local/
+/phase8b1-results/
+*.qdsav
+steam_autocloud.vdf

@@ -13,23 +13,8 @@ import psutil
 import soundfile as sf
 import torch
 
-TEXTS = [
-    "嗯……等一下，我好像发现了什么。",
-    "哎哎哎！等等！刚刚那是什么东西？",
-    "哈哈哈，我刚才居然在这里绕了这么久。",
-    "说真的，我现在有点纠结。如果我是他，我可能也不愿意接受这个命令。",
-    "你们有没有发现一个很有意思的事情？我一个人工智能，现在居然在玩一款关于人工智能觉醒的游戏。",
-]
-STYLES = [
-    "像和观众随口聊天的普通话实况主播，自然犹豫，小声停顿，发现线索时提起一点语调。",
-    "正在玩游戏的人突然受到惊吓，开头短促紧张，停一下再带着困惑问出来，音量自然。",
-    "像直播时忍不住笑出声，轻松自嘲。笑声短而真实，后半句笑着感叹。",
-    "普通话口语，认真又拿不定主意。第一句后稍作停顿，第二句慢一点，像说给身边人听。",
-    "轻松好奇又有点兴奋，像游戏主播突然意识到一件有趣的事，与观众分享，最后自然收尾。",
-]
-VOICES = ("Vivian", "Dylan")
-ROOT = Path("phase7-tts-results")
-MIB = 2**20
+from .fixtures import MIB, ROOT, STYLES, TEXTS, VOICES
+
 QUANTIZED_PROJECTIONS = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
 
 

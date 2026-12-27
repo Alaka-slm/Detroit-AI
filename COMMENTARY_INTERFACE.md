@@ -8,13 +8,19 @@
 .\.venv\Scripts\python.exe -m commentary.panel
 ~~~
 
-面板可选择音色、音量、语速、解说密度和演练间隔，可试听或运行原创演练。默认试音选项为 Windows 慧慧，解说密度为健谈型，最终音色由你试听后选择。
+用户已选定 Vivian。正式面板只提供 Qwen3-TTS 0.6B 的 Vivian 原生语速，可调应用音量、密度和演练间隔，默认健谈型、22 秒。历史试听引擎仅保留用于回归，加载失败会显示错误，不自动换声。
 
 - 安静型仅播报线索、关键决定与紧急反应。自然型增加正常探索内容。健谈型也会在有新话题时主动聊天。普通解说的初始最短间隔依次由优先级门槛和 15、12、7 秒基准约束。
-- 面板演练间隔可调，选择范围 5 至 30 秒。独立模型交互由 ChatSchedule 综合模式、有效话题、对白、队列积压和模型延迟调节。主动请求限一个待答，失败后至少等待 30 秒，模型仍繁忙时直接跳过闲聊。
+- 面板演练间隔可调，选择范围 14 至 30 秒。Vivian 普通动态发言另设至少 14 秒、至少上句合成耗时 1.25 倍的门槛。独立模型交互由 ChatSchedule 综合模式、话题、对白、积压和延迟调节。主动请求限一个待答，失败后至少等待 30 秒。决策请求不等待发言资格。
 - 「启用解说」与「静音」控制本程序的播放，不修改系统音量。独立音量作用于生成的 PCM，当前句播完后应用新的音量，静音立即请求中止。F12 会停止播放并清空队列。松开 F12 后点击「重新启用」解除锁定。
-- [慧慧](phase7-results/samples/Huihui.wav)、[康康](phase7-results/samples/Kangkang.wav)、[Kokoro 女声](phase7-results/samples/zf_001.wav)、[Kokoro 男声](phase7-results/samples/zm_010.wav)。每个 WAV 都以同样的台词依次演示普通聊天、紧张、幽默与沉思。音色有各自的停顿和重音，实时情绪字段只对语速作小幅调整。
-- Kokoro 模型需在 phase7-models/kokoro-int8-multi-lang-v1_1。从 [Sherpa-ONNX 官方模型页](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/kokoro.html)下载 kokoro-int8-multi-lang-v1_1.tar.bz2，提取到 phase7-models。参照其中的 LICENSE 使用。Windows 音色使用已安装的 WinRT 普通话组件。
+
+## Vivian 常驻接入
+
+以 `with Resident(8, gentle=True) as synth` 管理本机生命周期，在块内创建 `Session(path, run, synth, emergency)`，退出前务必 `session.close()`。Resident 来自 commentary.vivian，使用本地 audio.cpp 0.9.9 CPU 版和选型时转换的 GGUF。仅监听 127.0.0.1 的临时端口，使用结束立即退出。默认不上传文字或音频。面板不启动控制器。
+
+Session.observe 从当前场景的导航和 QTE 增量事件触发少量白名单反应。明确确认的事件用 `session.audio.react(kind, event_id, scene, observed, "confirmed")`，其中 observed 为事件发生时的 time.monotonic()，时间窗 800 毫秒。只在上游确认对应事实后调用。事件类别与文案见 commentary/reactions.py。相同事件与已播文案抑制 180 秒，同类冷却 22 秒，跨类至少 3 秒。缓存仅提供简短反应。情节分析和选择使用 Session.accept 中已通过票据校验的当次回答。
+
+独立生产线程最多保留一个待合成请求和一个进行中的请求。已收到的合适文案可在对白期间准备，播放前复核场景、时间和对白。切换场景、停用或急停会使未返回的任务失效。不会为了等解说延长动作授权。短时限请求可能来不及播完，调用方应接受静默。设备播放用 waveOut，每 4 毫秒轮询取消。缓存文件 SHA-256 与文本启动时核对。复测命令和音频见 [专项报告](PHASE_7B_REPORT.md)。
 
 ## 数据接入与对白
 

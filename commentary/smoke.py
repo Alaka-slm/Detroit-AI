@@ -16,20 +16,18 @@ def run():
     root.withdraw()
     panel = Panel(root)
     try:
-        limit = time.monotonic() + 3
+        limit = time.monotonic() + 25
         while panel.audio is None and time.monotonic() < limit:
             root.update()
             time.sleep(.01)
         assert panel.audio is not None, panel.error
         panel.settings()
-        assert panel.audio.voice == "Huihui"
-        panel.voice.set("Kokoro 男声 · zm_010")
-        panel.rate.set(1.17)
+        assert panel.audio.voice == "Vivian"
         panel.gain.set(.38)
         panel.density.set("安静型")
         panel.settings()
-        assert panel.audio.voice == "zm_010"
-        assert panel.audio.speed == 1.17 and panel.audio.gain == .38
+        assert panel.audio.voice == "Vivian"
+        assert panel.audio.speed == 1. and panel.audio.gain == .38
         assert panel.audio.density == "安静型"
         panel.mute()
         assert not panel.audio.enabled

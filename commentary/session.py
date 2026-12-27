@@ -11,6 +11,9 @@ from .memory import Memory
 from .protocol import prompt, route
 from .queue import SpeechQueue, normalize
 from .speech import WavePlayer
+from .vivian import Resident
+from .live import VivianQueue, AUTOMATIC
+from .device import Device
 
 
 class Session:
@@ -33,7 +36,20 @@ class Session:
         if self.persistence_error:
             self.worker.join()
             raise RuntimeError(self.persistence_error)
-        self.audio = SpeechQueue(synth, WavePlayer(self.path.parent, audible), emergency, self.remember_line)
+        self.device = None
+        try:
+            if isinstance(synth, Resident):
+                self.device = Device() if audible else None
+                self.audio = VivianQueue(synth, self.device or WavePlayer(self.path.parent, False),
+                                         emergency, self.remember_line)
+            else:
+                self.audio = SpeechQueue(synth, WavePlayer(self.path.parent, audible), emergency, self.remember_line)
+        except BaseException:
+            if self.device:
+                self.device.close()
+            self.work.put(None)
+            self.worker.join()
+            raise
         if getattr(synth, "voices", None):
             self.audio.voice = next(iter(synth.voices))
         now = time.monotonic()
@@ -119,6 +135,15 @@ class Session:
             self.ticket = None
         self.audio.context(scene, self.dialogue.update(scene, vision_state, now))
         events = self.reader.drain(pilot) if pilot is not None else []
+        if isinstance(self.audio, VivianQueue) and pilot is not None:
+            for event in events:
+                source,kind = event["source"],event["kind"]
+                if kind in AUTOMATIC.get(source, ()) and "at" in event:
+                    age = pilot.engine.clock()-event["at"]
+                    # Pilot timestamps may use a simulation clock, unlike speech expiry.
+                    if -.001 <= age <= .8 and str(getattr(pilot.memory,"scene",None))==str(scene):
+                        identity = (event["at"],event.get("event"),event.get("target"))
+                        self.audio.react(kind,identity,scene,now-max(0.,age),source)
         if vision_state.get("status") in (None, "ok"):
             self.remember_observation(scene, vision_state, pilot, now)
         return events
@@ -163,9 +188,14 @@ class Session:
             self.ticket = ticket
             self.scheduler.inflight = ticket.deadline
             return question
+        if isinstance(self.audio, VivianQueue) and (status["waiting"] or status["synthesizing"]
+                or (priority in ("chat","explore","analysis") and now < self.audio.next_chat)):
+            return None
         if self.scheduler.admit(now, (ticket.scene, ticket.event), self.audio.enabled,
                                 len(status["pending"]), status["dialogue"], self.audio.density, priority):
             self.ticket = ticket
+            if isinstance(self.audio, VivianQueue) and priority in ("chat","explore","analysis"):
+                self.scheduler.next = max(self.scheduler.next, now+22)
             return question
         return None
 
@@ -190,5 +220,7 @@ class Session:
 
     def close(self):
         self.audio.close()
+        if self.device:
+            self.device.close()
         self.work.put(None)
         self.worker.join()

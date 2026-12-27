@@ -21,6 +21,13 @@ class Line:
     emotion: str = "平常"
 
 
+@dataclass(frozen=True, eq=False)
+class Prepared(Line):
+    audio: object = None
+    origin: str = "dynamic"
+    offered: float = 0.
+
+
 def normalize(text):
     return re.sub(r"[^\w]", "", text.casefold())
 
@@ -175,12 +182,13 @@ class SpeechQueue:
 
             try:
                 complete = True
-                for index, sentence in enumerate(sentences(line.text)):
+                ready = isinstance(line, Prepared)
+                for index, sentence in enumerate([line.text] if ready else sentences(line.text)):
                     if cancelled():
                         complete = False
                         break
                     start = time.monotonic()
-                    samples, rate = self.synth.synthesize(sentence, voice, speed)
+                    samples, rate = line.audio if ready else self.synth.synthesize(sentence, voice, speed)
                     end = time.monotonic()
                     with self.cv:
                         self.synthesis.append(end - start)
