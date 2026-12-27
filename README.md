@@ -18,10 +18,11 @@
 | 1 | 环境检查 | ✅ 已完成（[ENVIRONMENT_REPORT.md](ENVIRONMENT_REPORT.md)） |
 | 2 | 运行环境、专用窗口捕获与输入安全测试 | ✅ 已完成（[PHASE_2_REPORT.md](PHASE_2_REPORT.md)） |
 | 3 | 虚拟 Xbox 控制层与安全底座 | ✅ 专用窗口验收完成（[PHASE_3_REPORT.md](PHASE_3_REPORT.md)） |
-| 4 | 感知与离线测试（截帧、裁剪、坐标映射、OCR 评估） | ⏳ 待开发 |
-| 5 | 决策闭环：观察 → 状态 → 决策 → 有界动作 → 再观察 | ⏳ 待开发 |
-| 6 | 游戏内输入兼容性、帧率与 QTE 成功率试验 | ⏳ 待开发 |
-| 7 | 渐进自主运行，含实时中文语音实况解说（本地免费 TTS） | ⏳ 待开发 |
+| 4 | 实时视觉、OCR、字幕时间线与只读面板 | 基础版已交付，实机部分验证（[报告](PHASE_4_REPORT.md) · [接口](VISION_INTERFACE.md)） |
+| 5 | 本地实时 QTE 与限时决策接口 | 模拟验证，真实 XInput 与游戏待测（[报告](PHASE_5_REPORT.md) · [接口](QTE_INTERFACE.md)） |
+| 6 | 自主导航、探索与交互 | 原创模拟环境验收完成（[报告](PHASE_6_REPORT.md) · [接口](NAVIGATION_INTERFACE.md)），实机待测 |
+| 7 | 长期记忆与实时中文解说 | 本地和原创模拟验收（[报告](PHASE_7_REPORT.md) · [记忆](MEMORY_INTERFACE.md) · [解说](COMMENTARY_INTERFACE.md)） |
+| 8 | 渐进自主运行 | 待指令 |
 
 完整规划见 [PROJECT_PLAN.md](PROJECT_PLAN.md)。
 

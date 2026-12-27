@@ -88,6 +88,14 @@ class Engine:
             self.backend.write(value)
             self.state = value
 
+    def cancel(self):
+        """Release the current sequence without rearming a safety stop."""
+        if self._check(self.clock()) and self.active:
+            self._write(NEUTRAL)
+            self.active = None
+            if self.armed:
+                self.last_result = "cancelled"
+
     def submit(self, command, received):
         now = self.clock()
         if not self._check(now):

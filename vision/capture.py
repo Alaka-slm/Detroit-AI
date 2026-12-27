@@ -63,7 +63,10 @@ class Source:
                                     not win32gui.GetClassName(fixture).startswith("DetroitAIProbe")):
             raise ValueError("only a local dedicated test window is allowed")
         self.process = psutil.Process(self.pid)
+        if fixture is None and Path(self.process.exe()) != GAME:
+            raise RuntimeError("target executable changed")
         self.cls = win32gui.GetClassName(self.hwnd)
+        self.require_focus = fixture is None
         self.configure(fps, roi)
         self.latest = None
         self.closed = threading.Event()
@@ -105,8 +108,14 @@ class Source:
                     return
                 if t - self.last < 1/fps - .001:
                     return
+                if self.require_focus and not self.focused():
+                    self.latest = None
+                    return
                 a, b, c, d = crop_bounds(roi, frame.width, frame.height)
                 image = cv2.cvtColor(frame.frame_buffer[b:d, a:c], cv2.COLOR_BGRA2BGR)
+                if self.require_focus and not self.focused():
+                    self.latest = None
+                    return
                 self.count += 1
                 self.latest = Frame(self.count, time.time_ns()//1_000_000, t, image, (a, b),
                                     (frame.width, frame.height), (time.perf_counter()-t)*1000)
@@ -132,19 +141,3 @@ class Source:
 
 def emergency():
     return bool(win32api.GetAsyncKeyState(0x7B) & 0x8000)
-
-
-if __name__ == "__main__":
-    import json
-    out = Path("phase4-results")
-    out.mkdir(exist_ok=True)
-    with Source() as src:
-        start = time.perf_counter()
-        while time.perf_counter()-start < 4 and not src.closed.is_set() and not emergency():
-            time.sleep(.02)
-        f = src.latest
-        if f is None:
-            raise RuntimeError(src.error or "no WGC frames")
-        print(json.dumps(dict(n=f.number, size=f.full_size, focused=src.focused(),
-                              mean=float(f.image.mean()), std=float(f.image.std()))))
-        cv2.imwrite(str(out/"window.png"), f.image)

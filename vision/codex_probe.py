@@ -11,6 +11,9 @@ OUT = ROOT/"phase4-results"
 
 
 def main():
+    from .samples import fixture
+    import cv2
+    OUT.mkdir(exist_ok=True)
     cli = shutil.which("codex")
     env = {k: v for k, v in os.environ.items()
            if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL",
@@ -27,6 +30,8 @@ def main():
     previous = None
     for i, scene, token in [(0, "menu", "42"), (2, "prompt", "交互"), (3, "choice", "15")]:
         image = OUT/f"sample-{i}.png"
+        if not cv2.imwrite(str(image), fixture(i).image):
+            raise RuntimeError("cannot create dedicated synthetic fixture")
         text = ("Read the attached synthetic UI. Return scene, evidence (transcribe visible "
                 "prompt or timer including numbers; for menu include English header and number), "
                 "instruction (menu: observe, prompt: read_prompt, choice: read_choices). "

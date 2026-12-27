@@ -1,5 +1,6 @@
 """Two offline OCR backends. Output coordinates refer to the full capture."""
 import asyncio
+import re
 import time
 
 import cv2
@@ -12,12 +13,14 @@ class LocalOCR:
             from rapidocr_onnxruntime import RapidOCR
             self.model = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1,
                                   det_limit_type="max", det_limit_side_len=960)
-        else:
+        elif name == "windows":
             from winrt.windows.globalization import Language
             from winrt.windows.media.ocr import OcrEngine
             self.model = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
             if not self.model:
                 raise RuntimeError("Windows simplified Chinese OCR unavailable")
+        else:
+            raise ValueError(name)
 
     async def _windows(self, image):
         from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat
@@ -50,6 +53,8 @@ class LocalOCR:
             lines = asyncio.run(self._windows(image))
         items = []
         for text, box, score in lines:
+            if self.name == "windows":
+                text = re.sub(r"(?<=[一-鿿0-9，。：！？])\s+(?=[一-鿿0-9，。：！？])", "", text)
             bounds = [round(v)+frame.origin[i % 2] for i, v in enumerate(box)]
             items.append(dict(text=text.strip(), box=bounds, confidence=score,
                               time_ms=frame.time_ms, frame=frame.number))

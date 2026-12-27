@@ -13,6 +13,8 @@ pynput==1.8.2
 pywin32==312
 PyYAML==6.0.5
 rapidocr-onnxruntime==1.4.4
+sherpa-onnx==2.0.4
+sherpa-onnx-core==2.0.4
 shapely==2.2.0
 six==1.17.0
 tqdm==4.70.2
@@ -24,4 +26,5 @@ winrt-Windows.Foundation.Collections==4!10.0.28000.3231
 winrt-Windows.Globalization==4!10.0.28000.3231
 winrt-Windows.Graphics.Imaging==4!10.0.28000.3231
 winrt-Windows.Media.Ocr==4!10.0.28000.3231
+winrt-Windows.Media.SpeechSynthesis==4!10.0.28000.3231
 winrt-Windows.Storage.Streams==4!10.0.28000.3231
