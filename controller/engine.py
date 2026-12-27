@@ -20,12 +20,13 @@ class Running:
 
 class Engine:
     def __init__(self, backend, foreground, emergency, clock=time.perf_counter,
-                 wall_ms=lambda: time.time_ns() // 1_000_000):
+                 wall_ms=lambda: time.time_ns() // 1_000_000, *, keep_on_action_timeout=False):
         self.backend = backend
         self.foreground = foreground
         self.emergency = emergency
         self.clock = clock
         self.wall_ms = wall_ms
+        self.keep_on_action_timeout = keep_on_action_timeout
         self.armed = False
         self.reason = "manual_arm_required"
         self.active = None
@@ -80,20 +81,35 @@ class Engine:
         elif now - self.last_tick > MAX_SCHEDULER_DELAY:
             self.stop("scheduler_overrun")
         elif self.active and now >= self.active.expires:
-            self.stop("action_timeout")
+            if not self.keep_on_action_timeout:
+                self.stop("action_timeout")
+            else:
+                self.active = None
+                self.last_result = "action_timeout"
+                if self.state != NEUTRAL:
+                    self._write_backend(NEUTRAL)
         return self.armed
 
-    def _write(self, value):
-        if value != self.state and self._check(self.clock()):
+    def _write_backend(self, value):
+        try:
             self.backend.write(value)
-            self.state = value
+        except Exception:
+            self.stop("device_write_failed")
+            raise
+        self.state = value
+
+    def _write(self, value):
+        active = self.active
+        if value != self.state and self._check(self.clock()) and self.active is active:
+            self._write_backend(value)
 
     def cancel(self):
         """Release the current sequence without rearming a safety stop."""
         if self._check(self.clock()) and self.active:
+            active = self.active
             self._write(NEUTRAL)
-            self.active = None
-            if self.armed:
+            if self.armed and self.active is active:
+                self.active = None
                 self.last_result = "cancelled"
 
     def submit(self, command, received):
@@ -141,6 +157,6 @@ class Engine:
             active.started_ns += duration_ns
             active.index += 1
         self._write(NEUTRAL)
-        if self.armed:
+        if self.armed and self.active is active:
             self.active = None
             self.last_result = "completed"

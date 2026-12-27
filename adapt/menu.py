@@ -91,6 +91,8 @@ def classify(text):
         return 'video'
     if '字幕' in text and '语言' in text:
         return 'language'
+    if '音讯' in text and '音频系统' in text and '音量' in text:
+        return 'audio'
     if '难度' in text and ('休闲' in text or '专家' in text or '经验' in text):
         return 'difficulty'
     if '键盘设定' in text and '按键绑定' in text:

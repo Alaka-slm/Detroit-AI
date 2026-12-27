@@ -1,6 +1,6 @@
 """Formal supervised observation and startup. B3 never opens a formal session."""
 import argparse
-import contextlib
+from contextlib import ExitStack
 from datetime import timedelta
 import queue
 import threading
@@ -14,13 +14,16 @@ import psutil
 from adapt.menu import Source, LocalOCR, identify, frame, emergency
 from adapt.saves import plain
 from adapt.isolation import directory
-from commentary.device import Device
-from commentary.vivian import Resident
+from commentary.vivian import LIVE_OPTIONS, LIVE_THREADS, Resident
 from .formal_policy import Cadence, resources
+from .formal_control import Controller
 from .formal_state import (LATCH, backup_check, connect, memory_counts, quota_status,
                            select, session_id)
 from .subscription import guard
 from qte.bench import monitor
+from .recording import OPENING
+from .vivian_output import Output
+import wave
 
 
 def wait_foreground(stop):
@@ -36,7 +39,7 @@ def wait_foreground(stop):
     raise RuntimeError('未检测到前台游戏窗口')
 
 
-def speech_worker(work, cancelled, settings, emit):
+def speech_worker(work, cancelled, settings, emit, output):
     resident = None
     try:
         while not cancelled():
@@ -55,43 +58,70 @@ def speech_worker(work, cancelled, settings, emit):
                 continue
             try:
                 if resident is None:
-                    resident = Resident(8,gentle=True).__enter__()
-                samples,rate = resident.synthesize(line,'Vivian',1.)
+                    resident = Resident(LIVE_THREADS,options=LIVE_OPTIONS,gentle=True).__enter__()
+                pcm,_ = resident.generate(line,max_tokens=160)
                 enabled,gain,_ = settings()
                 if not enabled or not still_current() or cancelled() or time.monotonic()>=expires:
                     continue
-                with contextlib.closing(Device()) as player:
-                    player.play(samples,rate,gain,lambda:cancelled() or not settings()[0] or
-                                not still_current() or time.monotonic()>=expires)
+                output.play(pcm,gain,
+                            lambda:cancelled() or not settings()[0] or
+                            not still_current() or time.monotonic()>=expires)
             except Exception:
-                emit(status='Vivian 动态解说暂不可用')
+                emit(status='Vivian 动态播放暂不可用')
                 return
     finally:
         if resident:
             resident.close()
 
 
-def formal_run(mode, stopped, emit, settings):
+def formal_run(mode, stopped, emit, settings, opening_confirmed=False):
     # Only invoked by the Phase 9-enabled panel. There is no game menu activation here.
     backup_check()
     quota,low = quota_status(stopped)
     guard(quota)
     if not low:
         raise RuntimeError('Terra Low 不可用')
-    emit(status='请切回游戏窗口。等待观察当前画面。')
-    source = wait_foreground(stopped)
+    with Output() as output:
+        emit(status='请切回游戏菜单',record='录像由用户手动操作')
+        source = wait_foreground(stopped)
+        with source:
+            first=frame(source)
+            if first.full_size!=(1920,1080):
+                raise RuntimeError('需要 1920×1080 窗口捕获')
+            if identify(LocalOCR('windows'),first)[0] not in ('main','pause'):
+                raise RuntimeError('需要从主菜单或已暂停界面准备')
+            if mode=='first' and opening_confirmed and settings()[0] and OPENING.is_file():
+                with wave.open(str(OPENING),'rb') as wav:
+                    if (wav.getnchannels(),wav.getsampwidth(),wav.getframerate())!=(1,2,24000):
+                        raise ValueError('Vivian 开场白格式不符')
+                    pcm=wav.readframes(wav.getnframes())
+                emit(status='收到手动录像确认，Vivian 正在播报开场')
+                output.play(pcm,settings()[1],lambda:stopped() or not source.focused())
+            emit(status='请按所选模式核对游戏提示并进入可观察界面')
+            observe(mode,stopped,emit,settings,output,source)
+
+
+def observe(mode,stopped,emit,settings,output,source):
     work = queue.Queue(1)
     closing = threading.Event()
-    stop = lambda: stopped() or closing.is_set() or not source.focused()
-    with source:
-        first=frame(source)
-        if first.full_size!=(1920,1080):
-            raise RuntimeError('需要 1920×1080 窗口捕获')
-        if identify(LocalOCR('windows'),first)[0]!='unknown':
-            raise RuntimeError('当前为菜单、暂停或过渡状态，请按所选模式人工进入可观察画面')
-        uid = select(mode)
-        with connect(uid,stop) as (journal,server):
-            worker = threading.Thread(target=speech_worker,args=(work,stop,settings,emit),daemon=True)
+    controller = None
+    stop = lambda: (stopped() or closing.is_set() or not source.focused()
+                    or (controller is not None and controller.stopped()))
+    try:
+        ocr=LocalOCR('windows')
+        until=time.monotonic()+90
+        while not stop() and time.monotonic()<until:
+            if identify(ocr,frame(source))[0]=='unknown':
+                break
+            closing.wait(.4)
+        else:
+            raise RuntimeError('未进入可观察画面或游戏失焦')
+        # One lease for the whole foreground play session, including model waits.
+        with ExitStack() as lifetime:
+            controller = lifetime.enter_context(Controller(source, emergency, LATCH))
+            uid = select(mode)
+            journal,server = lifetime.enter_context(connect(uid,stop))
+            worker = threading.Thread(target=speech_worker,args=(work,stop,settings,emit,output),daemon=True)
             worker.start()
             cadence = Cadence()
             epoch = 0
@@ -143,9 +173,12 @@ def formal_run(mode, stopped, emit, settings):
             finally:
                 closing.set()
                 try:
+                    controller.neutral()
                     journal.save(pending=journal.data.get('pending') or '恢复时重新观察')
                 finally:
                     worker.join()
+    finally:
+        closing.set()
 
 
 class Panel:
@@ -171,7 +204,8 @@ class Panel:
         for key,label,initial in (
             ('readiness','就绪检查','正在查询'),('status','运行状态','准备模式' if not phase9 else '待机'),
             ('quota','额度窗口','正在查询'),('game','游戏状态','等待识别'),('goal','当前目标',''),
-            ('decision','最近决策',''),('elapsed','运行时长','00:00:00'),('resource','系统资源','')):
+            ('decision','最近决策',''),('elapsed','运行时长','00:00:00'),('resource','系统资源',''),
+            ('record','本地录像','手动控制')):
             row=ttk.Frame(body)
             row.pack(fill='x',pady=4)
             ttk.Label(row,text=label,width=12).pack(side='left')
@@ -180,6 +214,7 @@ class Panel:
         audio=ttk.Frame(body)
         audio.pack(fill='x',pady=14)
         self.voice=tk.BooleanVar(value=True)
+        self.record_confirmed=tk.BooleanVar(value=False)
         self.gain=tk.DoubleVar(value=.35)
         self.rate=tk.IntVar(value=30)
         ttk.Checkbutton(audio,text='Vivian 语音',variable=self.voice).pack(side='left')
@@ -187,6 +222,8 @@ class Panel:
         ttk.Scale(audio,variable=self.gain,from_=0,to=1,length=130).pack(side='left')
         ttk.Label(audio,text='间隔（秒）').pack(side='left',padx=(18,4))
         ttk.Spinbox(audio,from_=15,to=90,textvariable=self.rate,width=6,state='readonly').pack(side='left')
+        ttk.Checkbutton(body,text='我已开始录像，可以播放首次开场白',
+                        variable=self.record_confirmed).pack(anchor='w',pady=(0,8))
         self.start_buttons={}
         row=ttk.Frame(body)
         row.pack(fill='x')
@@ -243,10 +280,12 @@ class Panel:
         self.telemetry=threading.Thread(target=monitor,args=(self.telemetry_stop,self.gpu),daemon=True)
         self.telemetry.start()
         self.values['status'].set('正在准备正式观察')
+        opening_confirmed=self.record_confirmed.get()
+        self.record_confirmed.set(False)
         def work():
             try:
                 formal_run(mode,lambda:self.cancel.is_set() or self.latch or emergency(),
-                           self.emit,lambda:self.settings)
+                           self.emit,lambda:self.settings,opening_confirmed)
             except Exception as exc:
                 self.emit(status='已停止观察 · '+str(exc)[:100])
             finally:

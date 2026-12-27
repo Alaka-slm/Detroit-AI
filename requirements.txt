@@ -28,3 +28,5 @@ winrt-Windows.Graphics.Imaging==4!10.0.28000.3231
 winrt-Windows.Media.Ocr==4!10.0.28000.3231
 winrt-Windows.Media.SpeechSynthesis==4!10.0.28000.3231
 winrt-Windows.Storage.Streams==4!10.0.28000.3231
+imageio-ffmpeg==0.8.2
+websocket-client==1.9.2

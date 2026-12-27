@@ -31,7 +31,7 @@ class Evidence(Reader):
 PLANS={'right':('main','RIGHT'),'left':('main','LEFT'),'stick':('main','LX'),
        'camera':('main','RX'),'options':('main','A'),'back':('options','B'),
        'stop_test':('main','RX'),'focus_test':('main','RX')}
-OPEN={'video':'影像','language':'语言','difficulty':'难度','controls':'操作方式'}
+OPEN={'video':'影像','audio':'音讯','language':'语言','difficulty':'难度','controls':'操作方式'}
 PLANS.update({name:('options','A') for name in OPEN})
 PLANS.update(next_tab=('options','RIGHT'),prev_tab=('options','LEFT'))
 PLANS.update({name+'_back':(name,'B') for name in OPEN})
@@ -96,7 +96,8 @@ def check(s,ocr,op):
         raise RuntimeError(('not the video settings page',hints))
     keyboard_return=(op=='keyboard_back' and scene=='keyboard' and 'Esc' in text and
                      title_is(b.image,'afterback',(.069,.272,.35,.38)))
-    controls_open=(op=='controls' and scene=='options' and '操作方式' in text and 'Esc' in text
+    controls_open=(op in ('controls','audio') and scene=='options' and OPEN[op] in text and
+                   ('Esc' in text or (op=='audio' and 'B' in hints))
                    and title_is(b.image,'settings',(.063,.275,.166,.376)))
     if (not permits(op,scene,sel,text) or highlight(b.image,scene)!=sel or
         (scene=='options' and not title_is(b.image,'settings',(.063,.275,.166,.376))) or
@@ -159,7 +160,7 @@ def probe(s,ocr,op,row):
         p=reader.expect(lambda x:not x['code'] and values(x)==ZERO,timeout=.32)
         reader.slot=p['slot']
         row['slot']=reader.slot
-        for _ in range(145 if op in ('scroll_video','keyboard_back','controls') else 35):
+        for _ in range(145 if op in ('scroll_video','keyboard_back','controls','audio') else 35):
             with lock:
                 engine.beat(clock())
                 if not engine.armed:
@@ -167,16 +168,18 @@ def probe(s,ocr,op,row):
             time.sleep(.06)
         f,scene,sel,text=check(s,ocr,op)
         row.update(before=sel,scene=scene,ocr=text)
-        if op=='controls' and 'A' not in buttons(f.image):
+        required_hint='B' if op=='audio' else 'A'
+        if op in ('controls','audio') and required_hint not in buttons(f.image):
             # The keyboard UI may ignore the first hot-plug input. Navigate
             # categories only. Never send A until the Xbox hint is visible.
             row['tabs']=[]
             for idx in range(4):
-                if sel=='操作方式' and 'A' in buttons(f.image):
+                if sel==OPEN[op] and required_hint in buttons(f.image):
                     break
-                if scene!='options' or sel not in ('难度','操作方式'):
+                left,right=('难度','操作方式') if op=='controls' else ('影像','音讯')
+                if scene!='options' or sel not in (left,right):
                     raise RuntimeError('unexpected category')
-                side='prev_tab' if sel=='操作方式' else 'next_tab'
+                side='prev_tab' if sel==right else 'next_tab'
                 f,scene,current,text=check(s,ocr,side)
                 if current!=sel or clock()-f.start>.10 or not valid() or Path(s.process.exe())!=GAME:
                     raise RuntimeError('tab changed')
@@ -199,7 +202,7 @@ def probe(s,ocr,op,row):
                 if idx>=1 and sel==current:
                     break
             f,scene,sel,text=check(s,ocr,op)
-            if 'A' not in buttons(f.image):
+            if required_hint not in buttons(f.image):
                 raise RuntimeError('no Xbox hint')
         if op=='scroll_video':
             row['pages']=[]

@@ -27,7 +27,8 @@ class Controller:
         self.lock = threading.RLock()
         self.halt = threading.Event()
         self.backend = ForegroundXbox(self.valid)
-        self.engine = Engine(self.backend, self.visible, lambda: emergency() or latch.exists())
+        self.engine = Engine(self.backend, self.foreground, self.emergency_latched,
+                             keep_on_action_timeout=True)
         getter = ctypes.WinDLL('xinput1_4').XInputGetState
         getter.argtypes = [ctypes.c_uint32,ctypes.POINTER(Packet)]
         getter.restype = ctypes.c_uint32
@@ -38,21 +39,37 @@ class Controller:
         code = self.get_state(slot, ctypes.byref(packet))
         return code, tuple(getattr(packet.pad,k) for k in AXES)
 
+    def foreground(self):
+        return (self.source.valid() and self.source.focused()
+                and not self.source.closed.is_set())
+
     def visible(self):
         f = self.source.latest
-        return (f is not None and time.perf_counter()-f.start<.20 and
-                self.source.valid() and self.source.focused() and not self.source.closed.is_set())
+        return f is not None and time.perf_counter()-f.start<.20 and self.foreground()
 
     def valid(self):
-        return self.visible() and not self.emergency() and not self.latch.exists()
+        return self.visible() and not self.emergency_latched()
+
+    def emergency_latched(self):
+        if self.emergency():
+            self.latch.touch()
+            return True
+        return self.latch.exists()
 
     def __enter__(self):
         if not self.valid() or any(self.read(i)[0]!=1167 for i in range(4)):
             raise RuntimeError('foreground, emergency latch or occupied XInput slot')
         try:
             self.engine.arm()
-            slots = [i for i in range(4) if self.read(i)==(0,xbox_values(NEUTRAL))]
-            if len(slots)!=1:
+            deadline = time.perf_counter() + .25
+            while True:
+                slots = [i for i in range(4) if self.read(i)==(0,xbox_values(NEUTRAL))]
+                if slots or time.perf_counter()>=deadline or not self.valid():
+                    break
+                self.engine.tick()
+                self.engine.beat(time.perf_counter())
+                time.sleep(.005)
+            if len(slots)!=1 or not self.engine.armed or not self.valid():
                 raise RuntimeError('cannot identify neutral Xbox slot')
             self.slot = slots[0]
             self.worker = threading.Thread(target=self.watch, daemon=True)
@@ -63,16 +80,29 @@ class Controller:
             raise
 
     def watch(self):
+        next_slot_check = 0.
         try:
             while not self.halt.wait(.005):
                 with self.lock:
-                    if self.emergency():
-                        self.latch.touch()
                     if not self.engine.armed:
                         return
+                    if self.engine.active and not self.visible():
+                        # A stale frame revokes movement immediately. A verified,
+                        # focused window may legitimately sit without frame updates.
+                        self.engine.cancel()
                     self.engine.tick()
                     if self.engine.armed:
-                        self.engine.beat(self.source.latest.start)
+                        now = time.perf_counter()
+                        self.engine.beat(now)
+                        if now >= next_slot_check:
+                            next_slot_check = now + .05
+                            if self.read(self.slot)[0] != 0:
+                                self.engine.stop('device_lost')
+        except Exception:
+            with self.lock:
+                if self.engine.armed:
+                    self.engine.stop('device_watch_failed')
+            raise
         finally:
             with self.lock:
                 if self.engine.armed:
@@ -81,6 +111,10 @@ class Controller:
     def neutral(self):
         with self.lock:
             self.engine.cancel()
+
+    def stopped(self):
+        with self.lock:
+            return not self.engine.armed
 
     def pause_game(self, policy, observation, *, calibrated, still_allowed):
         """Issue START only when both the feature and this scene are verified."""

@@ -18,6 +18,9 @@ EXE = ROOT / 'audiocpp/audiocpp_server.exe'
 MODEL = ROOT / 'models/audiocpp-0.6B/customvoice-q8.gguf'
 HOST = '127.0.0.1'
 RATE = 24000
+LIVE_THREADS = 6
+LIVE_OPTIONS = ('conv_weight_type=f16','kv_cache_type=f16','voice_prompt_cache_slots=0',
+                'speech_decoder_weight_type=q8_0')
 
 
 def wav(path, data):
@@ -96,17 +99,19 @@ class Resident:
         except (psutil.Error, OSError):
             return
 
-    def generate(self, text, seed=701, chunk=None):
+    def generate(self, text, seed=701, chunk=None, *, max_tokens=320):
         with self.lock:
             if self.done.is_set() or self.p.poll() is not None:
                 raise RuntimeError(self.reason or 'Vivian offline')
             if chunk and not self.streaming:
                 raise ValueError("PCM callbacks require streaming")
-            return self._request(text, seed, chunk)
+            if type(max_tokens) is not int or not 1<=max_tokens<=320:
+                raise ValueError('invalid speech token limit')
+            return self._request(text, seed, chunk,max_tokens)
 
-    def _request(self, text, seed, chunk):
+    def _request(self, text, seed, chunk, max_tokens):
         body = dict(model='vivian', input=text, voice='Vivian', language='zh', seed=seed,
-                    response_format='pcm', options=dict(speaker='Vivian', max_tokens='320'))
+                    response_format='pcm', options=dict(speaker='Vivian', max_tokens=str(max_tokens)))
         if self.streaming:
             body.update(stream_format='audio', stream=True)
         con = http.client.HTTPConnection(HOST, self.port, timeout=65)

@@ -14,13 +14,14 @@ from controller.engine import Engine, TICK
 
 
 class Fixture:
-    def __init__(self):
+    def __init__(self, *, persistent=False):
         self.t = 0
         self.foreground = True
         self.emergency = False
         self.pad = Simulated()
         self.engine = Engine(self.pad, lambda: self.foreground, lambda: self.emergency,
-                             lambda: self.t / 1000, lambda: 10000+self.t)
+                             lambda: self.t / 1000, lambda: 10000+self.t,
+                             keep_on_action_timeout=persistent)
 
     def advance(self, ms, beat=True):
         for tick in range(self.t+1, self.t+ms+1):
@@ -40,6 +41,65 @@ class Fixture:
 
 def hold(ms=100, **controls):
     return {"op": "hold", "ms": ms, "state": controls}
+
+
+class PersistentLeaseTests(unittest.TestCase):
+    def test_normal_completion_qte_wait_cancel_and_timeout_use_one_device(self):
+        from unittest.mock import patch
+
+        f = Fixture(persistent=True)
+        e = f.engine
+        with patch.object(f.pad,"open",wraps=f.pad.open) as opened, patch.object(
+                f.pad,"close",wraps=f.pad.close) as closed:
+            e.arm()
+            f.submit([hold(200, buttons=["A"], lt=.6, rt=1.)])
+            f.advance(10)
+            f.submit([hold(20, buttons=["X"])], priority="qte")
+            f.advance(5000)
+            self.assertEqual(f.pad.state, NEUTRAL)
+            self.assertIsNone(e.active)
+            f.submit([hold(200, buttons=["A"], rt=1.)])
+            e.cancel()
+            self.assertEqual(f.pad.state, NEUTRAL)
+            # Simulate an active deadline reached before the sequence finishes.
+            f.advance(2)
+            f.submit([hold(200, buttons=["B"], lt=1., rt=1.,
+                           left={"angle": 45, "strength": .5}, right={"angle": 45, "strength": .5})])
+            e.active.expires = e.clock() + .005
+            f.advance(20)
+            self.assertEqual(e.last_result, "action_timeout")
+            self.assertEqual(f.pad.state, NEUTRAL)
+            self.assertTrue(f.pad.connected)
+            f.submit([hold(30, buttons=["X"])])
+            f.advance(31)
+            opened.assert_called_once()
+            closed.assert_not_called()
+            f.emergency = True
+            f.advance(1)
+            self.assertEqual(e.reason, "F12")
+            self.assertFalse(f.pad.connected)
+            closed.assert_called_once()
+
+    def test_persistent_device_still_disconnects_for_safety_faults(self):
+        from unittest.mock import patch
+
+        for fault in ("focus_lost", "communication_timeout", "device_write_failed"):
+            with self.subTest(fault=fault):
+                f = Fixture(persistent=True)
+                f.engine.arm()
+                f.submit([hold(100, buttons=["A"])])
+                if fault=="focus_lost":
+                    f.foreground=False
+                    f.advance(1)
+                elif fault=="communication_timeout":
+                    f.advance(500,beat=False)
+                else:
+                    with patch.object(f.pad,"write",side_effect=OSError("device gone")):
+                        with self.assertRaises(OSError):
+                            f.engine.cancel()
+                self.assertEqual(f.engine.reason,fault)
+                self.assertFalse(f.pad.connected)
+                self.assertEqual(f.pad.state,NEUTRAL)
 
 
 class ControllerTests(unittest.TestCase):
