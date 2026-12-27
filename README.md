@@ -36,9 +36,9 @@
 ```
 controller/              本地控制器
   actions.py             动作（JSON）解析与校验
-  engine.py              调度引擎：步骤展开、过期、QTE 优先级
+  engine.py              安全与时序规则：过期、心跳、QTE 优先级、锁定
   backends.py            输出后端：sim / keys / xbox
-  runtime.py             窗口目标校验、心跳与安全锁定
+  runtime.py             独占输出的工作进程与窗口目标校验
   panel.py               测试面板与 JSON Lines 接口入口
   xinput_reader.py       独立 XInput 读取器（验收用）
   xbox_acceptance.py     虚拟 Xbox 设备验收
@@ -66,7 +66,7 @@ python -m venv .venv
 
 在面板中点「手动启用」，再点「运行组合演示」。按 **F12** 或点「停止」随时锁定输出。
 
-`xbox` 模式需要先单独安装 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)（系统级驱动，安装、卸载与影响说明见 [PHASE_3_REPORT.md](PHASE_3_REPORT.md)）。
+`xbox` 模式需要先单独安装 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)（系统级驱动，安装、卸载与影响说明见 [PHASE_3_REPORT.md](PHASE_3_REPORT.md)），并用 `controller/prepare_vgamepad.py` 部署校验过的 vgamepad 运行库（它不在 `requirements.txt` 中）。
 
 ## 动作接口
 
