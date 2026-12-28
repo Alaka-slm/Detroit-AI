@@ -1,4 +1,7 @@
-"""Walk 5 s, stop, turn the view, walk 5 s. Sticks only, no player model and no quota use."""
+"""Walk up to 5 s, stop, turn the view unless that would use an object, walk again.
+
+Sticks only, no player model and no quota use.
+"""
 from contextlib import ExitStack
 import json
 import sys
@@ -21,10 +24,10 @@ from .locomotion import Navigator
 from .subscription import Pause
 
 STEPS=(('第一次走路','WALK','U',5.),('转视角','LOOK','R',.95),('第二次走路','WALK','U',5.))
-WHY=dict(expired='走满了时间',stalled='人物没有往前移动，可能撞墙或被挡住',prompt='屏幕出现新的按键提示',
+WHY=dict(expired='走满了时间',stalled='撞墙或被挡住（正常）',prompt='屏幕出现必须马上处理的提示',
          dialogue='有人说话',cut='画面切换',lost_features='画面太暗或太空，看不清有没有在走',
-         new_instruction='屏幕上有新的按键提示',sensitive_screen='当前画面不适合走路',
-         view_changed='开始前画面变了',look_would_interact='旁边有右摇杆互动提示，转视角会误触',
+         new_instruction='屏幕上有必须马上处理的按键提示',sensitive_screen='当前画面不适合走路',
+         view_changed='开始前画面变了',look_would_interact='屏幕上有右操作杆互动提示',
          revisited='走了一会又回到原来的画面',interlock='按了 F12，或游戏不在最前面',
          interrupted='按了 F12，或游戏不在最前面',ocr_timeout='电脑读屏幕文字太慢',
          lease_lost='手柄输出中断',stale_frame='游戏画面卡顿',xinput_unconfirmed='手柄没有响应')
@@ -72,8 +75,34 @@ class Record:
         return file
 
 
-def exercise(source,pad,nav,stop,say,rest=1.,record=None,cause=lambda:None):
-    """Return True when every step ran for its full time. The sticks are released on every path."""
+def describe(row):
+    """One line of the summary."""
+    if row['skipped']:
+        return f"{row['name']}：已跳过，{row['why']}"
+    text=f"{row['name']}：{row['seconds']:.1f} 秒，{row['why']}"
+    if row['action']=='WALK':
+        passed='、'.join(f"“{p['text']}”（{'起步前就有' if not p['at'] else '第 %.1f 秒' % p['at']}）" for p in row['passed'])
+        text+='；路过的提示：'+(passed or '没有')
+    return text
+
+
+def summary(rows):
+    lost=[ms for row in rows for ms in row['outages']]
+    return ['—— 结果 ——',*map(describe,rows),
+            f'手柄输出中断：{len(lost)} 次'+(f'，最长约 {max(lost)/1000:.2f} 秒' if lost else '')]
+
+
+# A wall is an ordinary end of a walk. After these the next step may still run.
+CARRY_ON=('expired','stalled','lost_features','revisited')
+
+
+def exercise(source,pad,nav,stop,say,rest=1.,record=None,cause=lambda:None,rows=None):
+    """Return True when no step was cut short. rows collects the result of every step.
+
+    The sticks are released on every path.
+    """
+    rows=[] if rows is None else rows
+    good=True
     try:
         for i,(name,action,direction,seconds) in enumerate(STEPS):
             if stop():
@@ -92,20 +121,29 @@ def exercise(source,pad,nav,stop,say,rest=1.,record=None,cause=lambda:None):
                 why='电脑读屏幕文字时出错'
             elif r['reason'] in ('interlock','interrupted','fault'):
                 why=cause() or why
-            say(f"{name}：{r['ms']/1000:.1f} 秒，{why}"
-                +(f"，约 {r['first_motion_ms']/1000:.1f} 秒后画面开始移动"
-                  if action=='WALK' and 'first_motion_ms' in r else ''))
+            turned_down=action=='LOOK' and r['reason']=='look_would_interact'
+            still=action=='WALK' and r['reason']=='stalled' and r.get('moving',0)<3
+            if still:
+                why='人物一直没有动，可能起步时就顶着东西，也可能手柄没起作用'
+            if turned_down and r['ticks']:
+                why='转到一半出现右操作杆互动提示，提前停下'
+            row=dict(name=name,action=action,seconds=r['ms']/1000,why=why,reason=r['reason'],
+                     skipped=turned_down and not r['ticks'],passed=list(nav.passed),
+                     outages=r.get('outages_ms',[]))
+            rows.append(row)
+            say(describe(row))
             if r['reason']=='fault' and cause():
                 nav.fault=None
                 return False
             nav.halt()
-            if r['reason']!='expired':
+            if r['reason'] not in CARRY_ON and not turned_down:
                 return False
+            good=good and not still and (r['reason'] in ('expired','stalled') or turned_down)
             if not centred(pad):
                 say('停下时摇杆没有归零')
                 return False
             time.sleep(rest)
-        return True
+        return good
     finally:
         try:
             nav.halt()
@@ -171,12 +209,15 @@ def run(say):
                 return '游戏不在最前面'
         nav=Navigator(source,pad,lost,emit,folder)
         done=False
+        rows=[]
         try:
-            done=exercise(source,pad,nav,lost,tell,record=Record(folder,emit),cause=cause)
+            done=exercise(source,pad,nav,lost,tell,record=Record(folder,emit),cause=cause,rows=rows)
         finally:
             tell('摇杆已归零' if centred(pad) else '警告：没有确认摇杆归零，请按 F12')
-        tell('每次停下的截图和文字在：'+str(folder))
-        tell('测试完成：两次走路都走满了 5 秒' if done else '测试没有全部走完，原因见上面')
+            for line in summary(rows):
+                tell(line)
+            tell('截图和文字在：'+str(folder))
+        tell('测试正常完成' if done else '测试提前结束，或有一段不正常，原因见上面')
     return done
 
 

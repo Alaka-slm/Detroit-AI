@@ -24,7 +24,7 @@ from qte.bench import monitor
 from .recording import OPENING
 from .vivian_output import Output
 from .vivian_resident import SharedVoice, own_model, short_line, warm_budget
-from .tutorial import tutorial, query_objectives, query_trigger
+from .tutorial import casual, right_stick, tutorial, query_objectives, query_trigger
 from .locomotion import Navigator, NAV, DIRECTIONS
 from .skills import Skills, MOTION, compatible
 import wave
@@ -193,6 +193,7 @@ def run_loop(source,controller,journal,server,ocr,stop,emit,settings,work):
     from .player_cost import Meter
     meter=getattr(server,'meter',None) or Meter(emit)
     nav=Navigator(source,controller,stop,emit,ocr_factory=LocalOCR)
+    nav.prompt_folder=journal.mem.path.parent/'prompts'
     try:
         return _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter)
     finally:
@@ -308,6 +309,9 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
         kind=nav.tutorials.update(card)
         benign=nav.tutorials.benign(card)
         shown={} if benign or kind=='unclear' and not nav.tutorials.texts() else nav.tutorials.shown(card)
+        if casual(shown):
+            # Something nearby can be used. The player sees it in the next view, walking goes on.
+            shown={}
         obs=Observation.from_frame(current,words,shown,nav.revision)
         if pending:
             turn,prior,issued,why=pending
@@ -388,6 +392,9 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
             name=f"observe-{journal.data['turn']+1:02}.jpg"
             cv2.imwrite(str(nav.folder/name),cv2.resize(current.image,(1152,648)))
             emit(event='route_view',turn=journal.data['turn']+1,frame=current.number,file=name,text=words[:250])
+        if right_stick(card,words) or nav.tutorials.interact_near():
+            # The right stick would use the object, so turning the view is not offered.
+            view['options']=[a for a in view['options'] if a!='LOOK']
         if mode=='crop':
             view['roi']=ROI
         if reason=='executor_review':

@@ -17,6 +17,12 @@ from .subscription import Pause
 INSTRUCTIONS = ('按下','按住','连按','连续按','短按','摇杆','操作杆')
 VERBS = ('移动','互动','查看','查询','检视','调查','选择','攻击','躲避','闪避','奔跑','跳跃',
          '蹲下','推开','拉开','抓住','扫描','切换','确认','取消','瞄准','射击','攀爬','隐藏')
+HURRY = ('限时','倒计时','剩余时间','快速','迅速','立即','立刻','马上','尽快')
+INTERACT = '用右操作杆互动'
+# The same notice in the full-screen text, where its two lines are read separately.
+INTERACT_LINES = re.compile(r'(?<![一-龥])(教学\|?)?用?\|?(右(操作杆|摇杆)|鼠标)\|?互动(?![一-龥])')
+# A button letter next to a short word is a choice or an action waiting for a press.
+KEY_LABEL = re.compile(r'(^|\|)[ABXY][.:：·]?[一-龥]{1,6}(?=\||$)')
 
 
 def subtitle(ocr, picture):
@@ -46,7 +52,7 @@ def tutorial(ocr, picture):
 def parse(text):
     text = text.upper().replace('|', '')
     instruction = re.sub(r'[^A-Z0-9一-龥+]', '', text).strip('一')
-    if not any(word in instruction for word in ('教学','操作杆','摇杆','按住','连按','连续按','短按')):
+    if not any(word in instruction for word in ('教学','操作杆','摇杆','鼠标','按住','连按','连续按','短按')):
         return {}
     keys = re.findall(r'LT|RT|LB|RB|LS|RS|[ABXY]', instruction)
     mode = 'tap' if any(k in instruction for k in ('按下','短按')) else 'unknown'
@@ -54,7 +60,7 @@ def parse(text):
         mode = 'hold'
     elif '连按' in instruction or '连续按' in instruction:
         mode = 'repeat'
-    elif '操作杆' in instruction or '摇杆' in instruction:
+    elif '操作杆' in instruction or '摇杆' in instruction or re.search('用鼠标互动?$', instruction):
         mode = 'stick'
     return dict(text=instruction[:120], keys=keys, mode=mode)
 
@@ -71,13 +77,38 @@ def core(card):
     return re.sub('^教学','',card.get('text','')).strip('一')
 
 
+def casual(card):
+    """Only the notice that something nearby can be used. Ignoring it has no consequence.
+
+    Everything else, including anything that cannot be told apart, counts as urgent.
+    """
+    if not card or card.get('keys') or card.get('mode') in ('tap','hold','repeat'):
+        return False
+    text = re.sub('[0OI]','',core(card)).replace('右摇杆','右操作杆').replace('鼠标','右操作杆').strip('一')
+    return ('互' in text and set(text)&set('左右上下')=={'右'} and len(text)<=len(INTERACT)
+            and not any(h in text for h in HURRY)
+            and not any(v in text for v in VERBS if v!='互动')
+            and SequenceMatcher(None,text,INTERACT,autojunk=False).ratio()>=.83)
+
+
+def right_stick(card, words=''):
+    """Would turning the view with the right stick answer something on screen?"""
+    return bool(casual(card) or card.get('mode')=='stick'
+                or re.search(r'右\|?(操作杆|摇杆)|用\|?鼠标', words))
+
+
 def readable(card):
     """A header or a scrap of misread text says nothing about what to press."""
+    if card.get('mode')=='stick' and re.search('(操作杆|摇杆|鼠标)$', core(card)):
+        # Only the first line was read. What to do with the stick is still missing.
+        return False
     return bool(card.get('keys') or card.get('mode') in ('tap','hold','repeat','stick'))
 
 
 def compatible_wording(a, b):
     """Facts that change the required input must agree, however similar the text."""
+    if any(h in a for h in HURRY)!=any(h in b for h in HURRY):
+        return False
     for find in (lambda t:set(re.findall(r'LT|RT|LB|RB|LS|RS|[ABXY]',t)),
                  lambda t:set(t.replace('按下','').replace('一下',''))&set('左右上下'),
                  lambda t:{v for v in VERBS if v in t}):
@@ -96,6 +127,14 @@ def same_prompt(a, b):
         return True
     if x.startswith('objective:') and y.startswith('objective:'):
         return False
+    if casual(a) and casual(b):
+        # Mouse or stick, the game asks for the same thing.
+        return True
+    if casual(a)!=casual(b) and readable(a) and readable(b):
+        other = core(b if casual(a) else a)
+        if '互' not in other or abs(len(core(a))-len(core(b)))>1:
+            # Another action or extra words could be an urgent demand.
+            return False
     modes = {a.get('mode','unknown'),b.get('mode','unknown')}-{'unknown'}
     return (len(modes)<2 and compatible_wording(core(a),core(b))
             and SequenceMatcher(None,core(a),core(b),autojunk=False).ratio()>=.68)
@@ -117,7 +156,7 @@ class Tutorials:
     """Remember prompts already on screen, so a re-read is not a new event.
 
     The game loop calls update(). The walking watcher only calls changes(), which
-    never learns a new prompt. The loop must still see it and show it to the player.
+    never learns an urgent prompt. The loop must still see it and show it to the player.
     """
     def __init__(self, clock=time.monotonic):
         self.done=set()
@@ -177,14 +216,25 @@ class Tutorials:
         with self.lock:
             return [e['card']['text'] for e in self.known]
 
+    def learn(self,card):
+        # A button prompt that returns is a new request. A stick hint is not.
+        held=card.get('keys') or card.get('mode') in ('tap','hold','repeat')
+        self.known.append(dict(key=identity(card),card=card,gone=None,keep=3. if held else 12.))
+
+    def interact_near(self,seconds=1.5):
+        """Was the notice on screen just now? One failed reading does not remove it."""
+        with self.lock:
+            now=self.clock()
+            return any(casual(e['card']) and (e['gone'] is None or now-e['gone']<seconds) for e in self.known)
+
     def update(self,card):
         with self.lock:
             kind,e=self.observe(card)
             key=e['key'] if e else identity(card)
             if card and kind=='new':
-                # A button prompt that returns is a new request. A stick hint is not.
-                held=card.get('keys') or card.get('mode') in ('tap','hold','repeat')
-                self.known.append(dict(key=key,card=card,gone=None,keep=3. if held else 12.))
+                self.learn(card)
+            if casual(card):
+                kind='casual'
             if key.startswith('objective:'):
                 kind=('completed' if key in self.done else 'persistent' if key in self.seen else
                       'immediate' if query_trigger(card) else 'information')
@@ -203,7 +253,11 @@ class Tutorials:
                 return False
             if query_trigger(card):
                 return True
-            return kind=='new' and not (initial and same_prompt(initial,card))
+            if casual(card):
+                if kind=='new':
+                    self.learn(card)
+                return False
+            return kind=='new' and not (initial and readable(initial)==readable(card) and same_prompt(initial,card))
 
 
 def covered(line,text):
@@ -219,6 +273,9 @@ def extra_instruction(words,card,known=()):
     # A second prompt outside a repeated objective remains actionable.
     if identity(card).startswith('objective:'):
         words=re.sub(r'(按住)?\|?(RT|LT)\|?(以|来)?\|?(查询|查看|显示|检视)[你的当前亻丿小任务|]*目标','',words,count=1)
+    if KEY_LABEL.search(words):
+        return True
+    words=INTERACT_LINES.sub('',words)
     texts=[t for t in (card.get('text',''),*known) if t]
     return any(any(k in line for k in INSTRUCTIONS) and not any(covered(line,t) for t in texts)
                for line in words.split('|'))

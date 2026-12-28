@@ -193,7 +193,7 @@ class Skills:
         self.cancel()
         if (not old or old.get('local') or self.nav.alert or blocked(words) or urgent(words)
                 or extra_instruction(words,card,self.nav.tutorials.texts())
-                or card and not self.nav.tutorials.benign(card) and self.nav.tutorials.status!='persistent'
+                or card and not self.nav.tutorials.benign(card) and self.nav.tutorials.status not in ('persistent','casual')
                 or self.nav.stop() or old.get('valid_until',0)-time.perf_counter()<MIN_WALK+.3
                 or old.get('camera')!=self.nav.revision):
             return None

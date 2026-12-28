@@ -11,7 +11,7 @@ from qte.control import Intent, compile_step
 from qte.detect import KEYS
 from .formal_policy import Kind
 from .subscription import Pause
-from .tutorial import tutorial, Tutorials, subtitle
+from .tutorial import tutorial, Tutorials, right_stick, subtitle
 
 ACTIONS = ('WAIT','OBSERVE','STOP','MOVE','WALK','EXPLORE','LOOK','APPROACH','INTERACT','CHOOSE','QTE','GESTURE')
 ACTIVE = {'MOVE':'explore','LOOK':'explore','APPROACH':'explore',
@@ -228,6 +228,8 @@ def execute(d,seen,source,controller,journal,stop,ocr,bank,emit,book=None):
     walking=action in ('WALK','MOVE','APPROACH')
     book=book or Tutorials()
     original_card=tutorial(ocr,inspected) if walking else {}
+    if action=='LOOK' and (right_stick(tutorial(ocr,inspected),words) or book.interact_near()):
+        return '屏幕上有右操作杆互动提示，不转视角'
     if original_card and book.changes({},original_card):
         book.update(original_card)
     def interrupted(picture):
@@ -281,7 +283,7 @@ def execute(d,seen,source,controller,journal,stop,ocr,bank,emit,book=None):
                 # Keep the landmark in view and slow down before it fills the target width.
                 width=result['box'][2]-result['box'][0]
                 forward=min(y*.85,max(.24,(.23-width)*6))
-                value=State(left=(x*.52,forward),right=(x*.30,0))
+                value=State(left=(x*.52,forward))
             else:
                 power=.68 if action=='LOOK' else .85
                 axes=polar(DIRECTIONS[d['direction']],.60 if probe else power)

@@ -8,7 +8,8 @@ from .tutorial import Tutorials, extra_instruction, parse, readable
 LOG=PRIVATE/'formal'/'handoff-20261228-125807-304678+0800.jsonl'
 FALSE_STOP='新教学或界面变化'
 # Prompts the character must stop for, whatever was on screen before.
-REAL=('教学按住RT查询任务目标','教学按下A互动','教学连按X挣脱','教学用左操作杆移动','教学用右操作杆向下互动')
+REAL=('教学按住RT查询任务目标','教学按下A互动','教学连按X挣脱','教学用左操作杆移动','教学用右操作杆向下互动',
+      '教学快速用右操作杆互动','教学限时按下A躲避','教学用右操作杆互动躲开')
 
 
 def stamp(row):

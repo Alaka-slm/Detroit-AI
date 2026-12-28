@@ -11,7 +11,8 @@ from adapt.menu import frame, read, LocalOCR
 from controller.actions import State, polar
 from .formal_actions import DIRECTIONS, blocked, delta, ReflexWindow
 from .formal_actions import SPATIAL_TASK
-from .tutorial import corner, parse, tutorial, Tutorials, extra_instruction, readable, subtitle, INSTRUCTIONS
+from .tutorial import (casual, corner, parse, right_stick, tutorial, Tutorials, extra_instruction,
+                       subtitle, INSTRUCTIONS)
 from .decision_events import urgent
 
 clock=time.perf_counter
@@ -125,6 +126,10 @@ class Navigator:
         self.phase='idle'
         # The picture and text behind the start and the latest check, for later review.
         self.readings={}
+        # Notices walked past on this walk. They are recorded and otherwise ignored.
+        self.passed=[]
+        self.notice_at=None
+        self.prompt_folder=self.folder
 
     def active(self):
         return self.worker is not None and self.worker.is_alive()
@@ -136,8 +141,22 @@ class Navigator:
 
     def alerted(self):
         if self.alert:
-            return 'dialogue' if self.alert[0]=='dialogue' else 'prompt'
+            return dict(dialogue='dialogue',interact='look_would_interact').get(self.alert[0],'prompt')
         return None
+
+    def notice(self,card,raw,f):
+        """Note text, time and picture once each time the notice appears."""
+        now=clock()
+        if self.notice_at is None or now-self.notice_at>1.5:
+            row=dict(text=card['text'],raw=raw,at=round(now-self.started,2) if self.started else 0.,file=None)
+            if self.prompt_folder:
+                self.prompt_folder.mkdir(parents=True,exist_ok=True)
+                row['file']=f'prompt-{self.uid}-{f.number}.jpg'
+                small=cv2.resize(f.image,(1280,720),interpolation=cv2.INTER_AREA)
+                (self.prompt_folder/row['file']).write_bytes(cv2.imencode('.jpg',small)[1].tobytes())
+            self.passed.append(row)
+            self.emit(event='prompt_passed',id=self.uid,**row)
+        self.notice_at=clock()
 
     def renew(self,turn,direction,seen,seconds=None):
         """A fresh answer from the player extends the walk without letting go of the stick."""
@@ -167,6 +186,9 @@ class Navigator:
         self.alert=self.turn_update=None
         self.steer_results={}
         self.readings={}
+        self.passed=[]
+        self.notice_at=None
+        self.looking=d['action']=='LOOK'
         self.cancel.clear()
         self.start_time=clock()
         self.progress_at=None
@@ -187,25 +209,34 @@ class Navigator:
                 f=self.source.latest
                 if f is None:
                     return
-                raw=corner(ocr,f)
-                card=parse(raw)
-                line=subtitle(ocr,f)
-                self.readings['last']=dict(frame=f,corner=raw,card=card,line=line,words='')
-                if line:
-                    self.alert=('dialogue',line[:100])
+                self.alert=self.inspect(ocr,f)
+                if self.alert:
                     return
-                words=read(ocr,f)[0]
-                self.readings['last']=dict(frame=f,corner=raw,card=card,line=line,words=words)
-                self.checked=f.start
-                if urgent(words) or blocked(words) or self.tutorials.changes(self.card,card):
-                    self.alert=('prompt',card)
-                    return
-                if extra_instruction(words,card,self.shown_text+self.tutorials.texts()):
-                    self.alert=('instruction',words[:100])
-                    return
-                self.cancel.wait(.12)
+                # Look again sooner while a prompt is still too unclear to sort.
+                self.cancel.wait(.12 if self.tutorials.unclear is None else .04)
         except Exception as e:
             self.alert=('ocr_error',str(e))
+
+    def inspect(self,ocr,f):
+        """Read one picture. Return why to stop at once, or None to carry on."""
+        raw=corner(ocr,f)
+        card=parse(raw)
+        line=subtitle(ocr,f)
+        self.readings['last']=dict(frame=f,corner=raw,card=card,line=line,words='')
+        if line:
+            return 'dialogue',line[:100]
+        words=read(ocr,f)[0]
+        self.readings['last']=dict(frame=f,corner=raw,card=card,line=line,words=words)
+        self.checked=f.start
+        if urgent(words) or blocked(words) or self.tutorials.changes(self.card,card):
+            return 'prompt',card
+        if extra_instruction(words,card,self.shown_text+self.tutorials.texts()):
+            return 'instruction',words[:100]
+        if self.looking and right_stick(card,words):
+            return 'interact',card
+        if casual(card):
+            self.notice(card,raw,f)
+        return None
 
     def snapshot(self,f,k):
         if self.folder:
@@ -242,7 +273,9 @@ class Navigator:
                     or extra_instruction(words,self.card,self.shown_text+self.tutorials.texts())):
                 why='new_instruction'
                 return
-            if d['action']=='LOOK' and self.card.get('mode')=='stick' and readable(self.card):
+            if casual(self.card):
+                self.notice(self.card,raw,f)
+            if self.looking and (right_stick(self.card,words) or self.tutorials.interact_near()):
                 # The same stick answers the prompt. Turning the view would press it.
                 why='look_would_interact'
                 return
@@ -317,7 +350,8 @@ class Navigator:
         latest=settling+MAX_WALK
         walked=0
         self.snapshot(f,0)
-        self.detail=dict(moving=0,turning=0,recoveries=0,moving_ms=0)
+        self.detail=dict(moving=0,turning=0,recoveries=0,moving_ms=0,outages_ms=[])
+        dropped=False
         focus_epoch=self.pad.focus_epoch
         recovered_lease=False
         last_write=None
@@ -461,13 +495,20 @@ class Navigator:
                         recovered_lease=True
                         previous=None
                         self.detail['lease_recoveries']=1
+                        dropped=True
                         self.emit(event='stick_lease_recovery',id=self.uid,
                                   gap_ms=round(1000*(clock()-last_write)) if last_write else None)
                         last=f
                         continue
+                    if last_write is not None:
+                        self.detail['outages_ms'].append(round(1000*(clock()-last_write)))
                     return 'lease_lost'
                 raise
             wrote=clock()
+            if dropped and last_write is not None:
+                # From the last confirmed push to the next one.
+                self.detail['outages_ms'].append(round(1000*(wrote-last_write)))
+            dropped=False
             if last_write is not None:
                 self.detail['max_tick_gap_ms']=max(self.detail.get('max_tick_gap_ms',0),
                                                    round(1000*(wrote-last_write)))
