@@ -3,6 +3,7 @@ import time
 from .formal_actions import DIRECTIONS, SKILLS, blocked
 from .decision_events import urgent
 from .spatial import Topology, PASSAGES
+from .locomotion import MIN_WALK
 from .tutorial import identity, query_objectives, query_trigger, extra_instruction
 
 MOTION=('EXPLORE','WALK','APPROACH','LOOK')
@@ -77,8 +78,8 @@ class Skills:
             if direction not in DIRECTIONS:
                 return None
             probe=probe or conf<.70
-            if probe:
-                seconds=min(seconds or 1.45,1.45)
+            if probe and action!='LOOK':
+                seconds=MIN_WALK
             return dict(d,skill=skill,action=action,direction=direction,spatial=True,
                         box=box or [],target=candidate,seconds=seconds,probe=probe,**kw)
         def bad(k):
@@ -97,7 +98,7 @@ class Skills:
             if not bad(k) and n['failures'].get(k,0)<1 and requested in ('AUTO','ApproachTarget'):
                 return make('ApproachTarget','APPROACH',k,box=d['box'])
         if requested=='Turn' and direct and not bad(direction):
-            return make('Turn','EXPLORE',direction,seconds=1.45,probe=True)
+            return make('Turn','EXPLORE',direction,seconds=MIN_WALK,probe=True)
         if (act=='WALK' and direct and not bad(direction) and requested in ('Walk','AUTO')
                 and not d.get('candidates') and n['attempts'].get(direction,0)<2):
             return make('Walk','WALK',direction)
@@ -191,8 +192,9 @@ class Skills:
         old=self.retry
         self.cancel()
         if (not old or old.get('local') or self.nav.alert or blocked(words) or urgent(words)
-                or extra_instruction(words,card) or card and not self.nav.tutorials.benign(card)
-                or self.nav.stop() or old.get('valid_until',0)-time.perf_counter()<1.8
+                or extra_instruction(words,card,self.nav.tutorials.texts())
+                or card and not self.nav.tutorials.benign(card) and self.nav.tutorials.status!='persistent'
+                or self.nav.stop() or old.get('valid_until',0)-time.perf_counter()<MIN_WALK+.3
                 or old.get('camera')!=self.nav.revision):
             return None
         d=dict(old,action='EXPLORE',direction='NONE',skill='AUTO',box=[],candidates=[],
@@ -200,5 +202,5 @@ class Skills:
         self.observe(f,d)
         p=self.compile(d,local=True)
         if p:
-            p.update(probe=True,seconds=min(1.4,p.get('seconds') or 1.4))
+            p.update(probe=True,seconds=.95 if p['action']=='LOOK' else MIN_WALK)
         return p

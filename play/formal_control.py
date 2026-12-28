@@ -168,7 +168,7 @@ class Controller:
 
     def send(self, action_id, state, kind, scene, frame, permitted, ms=110):
         """Issue once and sample Windows feedback. The caller owns visual confirmation."""
-        longer_stick_pulse = (kind==Kind.MOVEMENT and ms in (300,600,1800)
+        longer_stick_pulse = (kind==Kind.MOVEMENT and ms in (300,600,1800,3200)
                               and not state.buttons and not state.lt and not state.rt
                               and (any(state.left) ^ any(state.right))
                               and all(-1<=axis<=1 for axis in (*state.left,*state.right)))

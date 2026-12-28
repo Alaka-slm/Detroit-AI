@@ -84,7 +84,7 @@ class Script:
         return d,.1
 
 
-def exercise(world,player,events,ticks):
+def exercise(world,player,events,ticks,limit=14):
     start=time.perf_counter()
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
         root=Path(tmp)
@@ -97,7 +97,7 @@ def exercise(world,player,events,ticks):
                 return result
             pad.steer=sample
             def stop():
-                return player.end is not None or time.perf_counter()-start>14
+                return player.end is not None or time.perf_counter()-start>limit
             formal.run_loop(world,pad,journal,player,NoOCR(),stop,lambda **x:events.append(x),
                             lambda:(False,.3,30),queue.Queue(1))
 
@@ -132,15 +132,16 @@ class Tests(unittest.TestCase):
         self.assertTrue(any(e.get('repeat') for e in events))
 
     def test_long_wait_expires_safely(self):
-        player=Script(10)
+        player=Script(14)
         events,ticks=[],[]
         world=Scroll()
-        exercise(world,player,events,ticks)
+        exercise(world,player,events,ticks,limit=22)
         self.assertIsNotNone(player.end)
         result=next(e['feedback'] for e in events if e.get('event')=='nav_end')
         self.assertEqual(result['reason'],'expired')
-        self.assertGreater(result['ms'],6500)
-        self.assertLess(result['ms'],7700)
+        # It outlives its own 7.6 s plan while the player thinks, but never the hard limit.
+        self.assertGreater(result['ms'],10500)
+        self.assertLess(result['ms'],12300)
         self.assertEqual(world.state,NEUTRAL)
         self.assertGreater(player.end-world.trace[-1][0],2)
         self.assertTrue(any(e.get('event')=='model_outcome' and e['executed'] and e['progress']

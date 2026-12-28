@@ -11,11 +11,18 @@ from adapt.menu import frame, read, LocalOCR
 from controller.actions import State, polar
 from .formal_actions import DIRECTIONS, blocked, delta, ReflexWindow
 from .formal_actions import SPATIAL_TASK
-from .tutorial import tutorial, Tutorials, extra_instruction
+from .tutorial import tutorial, Tutorials, extra_instruction, readable, subtitle, INSTRUCTIONS
 from .decision_events import urgent
 
 clock=time.perf_counter
 NAV=('WALK','APPROACH','EXPLORE')
+# Recorded starts: the character needs 1.5 to 1.9 s of steady stick before moving.
+MIN_WALK=3.2
+START_GRACE=3.5
+# Real walks never looked still for more than two samples (0.36 s) once under way.
+STILL_SAMPLES=4
+# Longest walk on one answer from the player, however long the next answer takes.
+MAX_WALK=12.
 GUIDE=('探索用 EXPLORE 或 WALK，direction 选当前画面可通行地面的屏幕方向。'
        '不需要看见最终目的地。接近可见地标用 APPROACH，给出初始方向和地标框。'
        '本地光流将持续执行数秒。若迷路，用 LOOK 环顾，比较未走过的方向。'
@@ -113,9 +120,27 @@ class Navigator:
         self.views=deque(maxlen=16)
         self.mapping={}
         self.tutorials=Tutorials()
+        self.thinking=threading.Event()
+        self.progress_at=None
+        self.phase='idle'
 
     def active(self):
         return self.worker is not None and self.worker.is_alive()
+
+    def healthy(self):
+        """Under way, with visible progress within the last second."""
+        return (self.active() and self.phase=='walk' and not self.alert and self.progress_at is not None
+                and clock()-self.progress_at<1.)
+
+    def alerted(self):
+        if self.alert:
+            return 'dialogue' if self.alert[0]=='dialogue' else 'prompt'
+        return None
+
+    def renew(self,turn,direction,seen,seconds=None):
+        """A fresh answer from the player extends the walk without letting go of the stick."""
+        self.turn_update=(turn,DIRECTIONS[direction],max(MIN_WALK,seconds or 7.6),seen.start+18)
+        self.thinking.clear()
 
     def context(self):
         return dict(active=self.active(),motion=self.track,attempts=list(self.history)[-6:],
@@ -126,6 +151,7 @@ class Navigator:
                 and v['reason'] in ('stalled','recovery_scan','revisited')]
 
     def halt(self):
+        self.thinking.clear()
         if self.worker:
             self.cancel.set()
             self.worker.join()
@@ -140,9 +166,14 @@ class Navigator:
         self.steer_results={}
         self.cancel.clear()
         self.start_time=clock()
+        self.progress_at=None
+        self.phase='observe'
         self.uid='nav-'+str(uid)
-        self.deadline=min(seen.start+18,self.start_time+(seconds or (7.6 if d['confidence']>=.8 else 3.4)))
-        self.deadline=min(self.deadline,d.get('valid_until',self.deadline))
+        self.seconds=seconds or (7.6 if d['confidence']>=.8 else 4.6)
+        if d['action']!='LOOK':
+            self.seconds=max(MIN_WALK,self.seconds)
+        self.limit=min(seen.start+18,d.get('valid_until',float('inf')))
+        self.deadline=min(self.limit,self.start_time+self.seconds)
         self.worker=threading.Thread(target=self._run,args=(d,seen,bank or {}),daemon=True)
         self.worker.start()
 
@@ -154,12 +185,16 @@ class Navigator:
                 if f is None:
                     return
                 card=tutorial(ocr,f)
+                line=subtitle(ocr,f)
+                if line:
+                    self.alert=('dialogue',line[:100])
+                    return
                 words=read(ocr,f)[0]
                 self.checked=f.start
                 if urgent(words) or blocked(words) or self.tutorials.changes(self.card,card):
                     self.alert=('prompt',card)
                     return
-                if extra_instruction(words,card):
+                if extra_instruction(words,card,self.shown_text+self.tutorials.texts()):
                     self.alert=('instruction',words[:100])
                     return
                 self.cancel.wait(.12)
@@ -183,17 +218,34 @@ class Navigator:
         try:
             f=frame(self.source)
             ocr=self.ocr_factory('windows')
+            # Prompts in the frame that produced this plan were already considered.
+            before=tutorial(ocr,seen)
+            self.shown_text=[t for t in [before.get('text',''),*read(ocr,seen)[0].split('|')]
+                             if any(k in t for k in INSTRUCTIONS)]
             self.card=tutorial(ocr,f)
             words=read(ocr,f)[0]
             if blocked(words) or urgent(words):
                 why='sensitive_screen'
                 return
-            if self.tutorials.changes({},self.card) or extra_instruction(words,self.card):
+            if subtitle(ocr,f):
+                why='dialogue'
+                return
+            if (self.tutorials.changes(before,self.card)
+                    or extra_instruction(words,self.card,self.shown_text+self.tutorials.texts())):
                 why='new_instruction'
+                return
+            if d['action']=='LOOK' and self.card.get('mode')=='stick' and readable(self.card):
+                # The same stick answers the prompt. Turning the view would press it.
+                why='look_would_interact'
                 return
             if delta(seen,f)>17:
                 why='view_changed'
                 return
+            self.deadline=min(self.limit,clock()+self.seconds)
+            if d['action']!='LOOK' and self.deadline-clock()<MIN_WALK-.1:
+                why='too_late'
+                return
+            self.checked=clock()
             watcher=threading.Thread(target=self.watch,daemon=True)
             watcher.start()
             why=self.drive(d,seen,bank)
@@ -249,11 +301,13 @@ class Navigator:
         ref=f
         last=f
         mark=f.start
-        still=blind=tries=0
-        until=0
+        still=0
         start_angle=angle
         next_tick=clock()
         self.phase='look' if look else 'walk'
+        settling=clock()
+        latest=settling+MAX_WALK
+        walked=0
         self.snapshot(f,0)
         self.detail=dict(moving=0,turning=0,recoveries=0,moving_ms=0)
         focus_epoch=self.pad.focus_epoch
@@ -275,10 +329,14 @@ class Navigator:
             wait=next_tick-clock()
             if wait>0 and self.cancel.wait(wait):
                 break
+            if self.alert or clock()-self.checked>.85:
+                return self.alerted() or 'ocr_timeout'
+            if (self.deadline-clock()<.3 and self.thinking.is_set() and not crossing
+                    and d.get('skill')!='Turn' and self.healthy()):
+                # The player is still thinking and the way is clear, so keep going.
+                self.deadline=max(self.deadline,min(self.limit,latest,clock()+.6))
             if clock()+.025>=self.deadline:
                 return 'expired'
-            if self.alert or clock()-self.checked>.85:
-                return 'prompt' if self.alert else 'ocr_timeout'
             f=frame(self.source,last.start,timeout=.18)
             self.last_frame=f
             if f.full_size!=seen.full_size or f.image[::16,::16].std()<5:
@@ -293,9 +351,18 @@ class Navigator:
                 update=self.turn_update
                 self.turn_update=None
                 if isinstance(update,tuple):
-                    applied_turn,angle=update
+                    applied_turn,angle,seconds,self.limit=update
+                    self.deadline=max(self.deadline,min(self.limit,now+seconds))
+                    latest=now+MAX_WALK
+                    self.detail['renewed']=self.detail.get('renewed',0)+1
                 else:
                     angle=update
+                anchor=None
+                speed=power
+                if abs((angle-current+180)%360-180)>50:
+                    # Turning round takes as long as setting off.
+                    settling=now
+                    walked=still=0
             if f.start-ref.start>=.18:
                 now_im=thumb(f)
                 v=measure(prev,now_im)
@@ -323,10 +390,8 @@ class Navigator:
                 bg=math.hypot(v['dx'],v['dy'])
                 if v['n']<7:
                     label='unknown'
-                    blind+=1
                 else:
-                    blind=0
-                    if self.phase in ('look','scan'):
+                    if look:
                         label='camera' if bg>1 else 'limited'
                     elif bg>1.35 or abs(v['scale']-1)>.006 or v['spread']>1.5:
                         label='translation_candidate' if v['body']>.85 or v['spread']>.8 or abs(v['scale']-1)>.005 else 'pan_uncertain'
@@ -334,6 +399,10 @@ class Navigator:
                         label='turn_or_animation' if v['body']>.65 else 'stationary'
                 progress=label=='translation_candidate'
                 if progress and self.phase=='walk':
+                    # The first shifts can be the camera settling, not steps.
+                    if now-settling>1.2:
+                        walked+=1
+                        self.progress_at=now
                     if self.started:
                         self.detail['moving_ms']+=round(1000*max(0,min(.30,f.start-max(ref.start,self.started))))
                     for axis in ('x','y'):
@@ -349,45 +418,20 @@ class Navigator:
                     return 'turned'
                 if crossing and label in ('unknown','stationary'):
                     return 'passage_probe'
-                if blind>=2:
-                    return 'lost_features'
                 if self.phase=='walk':
                     still=0 if progress else still+1
-                    if still>=(7 if self.detail['moving']>=3 else 10):
-                        if tries>=1 or self.deadline-now<2.30 or d.get('skill')=='PassThrough':
-                            return 'stalled'
-                        self.pad.neutral()
-                        previous=None
-                        self.phase='reverse'
-                        tries+=1
-                        self.detail['recoveries']=tries
-                        self.emit(event='avoidance',id=self.uid,blocked_angle=round(current))
-                        angle=current=current+180
-                        # Real characters can spend over a second turning before
-                        # taking a step. Keep the reverse probe bounded, but long
-                        # enough for visible separation from the obstacle.
-                        until=now+1.8
-                        speed=.68
-                        still=0
-                        anchor=None
+                    # Setting off is never "stuck". Once walking, a wall stops it at once.
+                    if ((walked>=3 and still>=STILL_SAMPLES) or
+                            (walked<3 and now-settling>=START_GRACE and still>=STILL_SAMPLES)):
+                        return 'lost_features' if label=='unknown' else 'stalled'
                     if self.started and now-self.started>2 and progress and cv2.absdiff(initial,now_im).mean()<4:
                         return 'revisited'
                 prev,ref=now_im,f
-            if self.phase=='reverse' and now>=until:
-                if (self.card and not self.tutorials.benign(self.card)) or self.alert:
-                    return 'stalled'
-                self.phase='scan'
-                until=now+.32
-                angle=current=0 if math.cos(math.radians(start_angle))<=0 else 180
-                speed=.46
-            elif self.phase=='scan' and now>=until:
-                # Stop after a camera change. A new view must authorize the detour.
-                return 'recovery_scan'
             if self.stop() or self.cancel.is_set() or self.alert:
                 break
             current+=max(-12,min(12,(angle-current+180)%360-180))
             axes=polar(current,speed)
-            value=State(right=axes) if self.phase in ('look','scan') else State(left=axes)
+            value=State(right=axes) if look else State(left=axes)
             # Frame acquisition and optical flow can use up the remaining lease.
             if self.deadline-clock()<.025:
                 return 'expired'
@@ -438,5 +482,5 @@ class Navigator:
                     mark=f.start
             last=f
             next_tick=max(next_tick+.05,clock()+.002)
-        return 'interrupted'
+        return self.alerted() or 'interrupted'
 

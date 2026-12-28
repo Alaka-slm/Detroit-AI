@@ -36,6 +36,8 @@ class World(Simulated):
         self.number=self.stage=self.opens=self.closes=0
         self.trace=[]
         self.image=None
+        self.offset=0
+        self.pushed=None
         self.render()
         self.in_focus=True
 
@@ -52,7 +54,7 @@ class World(Simulated):
                 cv2.putText(img,'BEACON REACHED',(460,940),0,2,(220,240,240),5)
         else:
             for i in range(19):
-                x=40+i*95+self.stage*4
+                x=40+(i*95+self.stage*4+self.offset)%1805
                 cv2.rectangle(img,(x,200),(x+47,898),(56,90,100),-1)
             cv2.putText(img,str(self.stage)+' '+CUES[self.stage],(90,140),0,2.8,(240,240,230),6)
             for i in range(6):
@@ -84,8 +86,21 @@ class World(Simulated):
             self.stage+=1
         self.render()
 
+    def scroll(self):
+        """The scenery moves past while either stick is held, as it does in the game."""
+        now=time.perf_counter()
+        if any((*self.state.left,*self.state.right)) and not self.online:
+            if self.pushed is None:
+                self.pushed=now-self.offset/50
+            if int((now-self.pushed)*50)-self.offset>=4:
+                self.offset=int((now-self.pushed)*50)
+                self.render()
+        else:
+            self.pushed=None
+
     @property
     def latest(self):
+        self.scroll()
         self.number+=1
         return Frame(self.number,0,time.perf_counter(),self.image,(0,0),(1920,1080),0)
 
@@ -296,7 +311,7 @@ class LoopTests(unittest.TestCase):
         result=run(w,player,events)
         self.assertEqual(w.stage,7,events)
         self.assertEqual(len(player.views),8)
-        self.assertTrue(all(v['checkpoint'].get('feedback') for v in player.views[1:]))
+        self.assertTrue(all(v['checkpoint'].get('feedback') or v['navigation']['active'] for v in player.views[1:]))
         self.assertEqual(w.trace[-2:],['MOVE','A'])
         self.assertEqual(w.trace.count('X'),1)
         self.assertEqual(w.trace.count('Y'),1)

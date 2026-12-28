@@ -278,7 +278,10 @@ class Topology:
                 n['unexplored'].remove(direct)
             if jam:
                 n['blocked'][direct]=n['blocked'].get(direct,0)+1
-        if not sent or jam or not clean or (not shift and not look) or why in ('lost_features','target_lost'):
+        # Real steps that a newer answer redirected or replaced are not a failed direction.
+        walked=shift and not jam and why in ('expired','interrupted','dialogue','prompt')
+        if not walked and (not sent or jam or not clean or (not shift and not look)
+                           or why in ('lost_features','target_lost')):
             self.failure=why
             if not look:
                 n['failures'][direct]=n['failures'].get(direct,0)+1

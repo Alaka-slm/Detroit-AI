@@ -11,7 +11,7 @@ from qte.control import Intent, compile_step
 from qte.detect import KEYS
 from .formal_policy import Kind
 from .subscription import Pause
-from .tutorial import tutorial
+from .tutorial import tutorial, Tutorials, subtitle
 
 ACTIONS = ('WAIT','OBSERVE','STOP','MOVE','WALK','EXPLORE','LOOK','APPROACH','INTERACT','CHOOSE','QTE','GESTURE')
 ACTIVE = {'MOVE':'explore','LOOK':'explore','APPROACH':'explore',
@@ -205,7 +205,7 @@ class ReflexWindow:
                                                      (self.key,),time.perf_counter())
 
 
-def execute(d,seen,source,controller,journal,stop,ocr,bank,emit):
+def execute(d,seen,source,controller,journal,stop,ocr,bank,emit,book=None):
     action=d['action']
     if action not in ACTIVE:
         return None
@@ -225,8 +225,14 @@ def execute(d,seen,source,controller,journal,stop,ocr,bank,emit):
     scene,words=observe(ocr,inspected)
     if scene=='blocked':
         return '界面变化，停止输入并重新观察'
-    walking=action in ('WALK','APPROACH')
+    walking=action in ('WALK','MOVE','APPROACH')
+    book=book or Tutorials()
     original_card=tutorial(ocr,inspected) if walking else {}
+    if original_card and book.changes({},original_card):
+        book.update(original_card)
+    def interrupted(picture):
+        return (book.changes(original_card,tutorial(ocr,picture)) or bool(subtitle(ocr,picture))
+                or observe(ocr,picture)[0]=='blocked')
     f=frame(source,inspected.start)
     if (delta(seen,f)>(22 if instant else 16) or delta(inspected,f)>9
             or (instant and not matches(seen,f,box))):
@@ -247,12 +253,13 @@ def execute(d,seen,source,controller,journal,stop,ocr,bank,emit):
     reports=[]
     initial=f
     reason='完成短操作'
-    pulse_ms = 600 if action=='MOVE' else 300 if action=='LOOK' else 110 if instant else 145
+    pulse_ms = 300 if action=='LOOK' else 110 if instant else 145
     if gesture or (instant and d['button'].startswith('HOLD:')):
         pulse_ms=1250
-    if action=='WALK':
-        pulse_ms=1800
-    if probe:
+    if action in ('WALK','MOVE'):
+        # The character needs up to 1.9 s before the first step.
+        pulse_ms=3200
+    elif probe:
         pulse_ms=300
     repeat=instant and d['button'].startswith('3X:')
     pulse_limit = 10 if track else 3 if repeat else 1
@@ -322,12 +329,11 @@ def execute(d,seen,source,controller,journal,stop,ocr,bank,emit):
                         journal.save(objective_text=[objective_text])
                         emit(event='held_observation',key=d['button'],text=objective_text)
                 if walking and current.start-progress_frame.start>.35:
-                    if delta(progress_frame,current)<.5:
+                    if (track or current.start-report.sent_at>2.6) and delta(progress_frame,current)<.5:
                         reason='疑似障碍，重新判断方向'
                         break
                     progress_frame=current
-                    card=tutorial(ocr,current)
-                    if (card and card!=original_card) or observe(ocr,current)[0]=='blocked':
+                    if interrupted(current):
                         reason='新教学或界面变化'
                         break
                 if not instant and reflex.check(current):
@@ -367,7 +373,7 @@ def execute(d,seen,source,controller,journal,stop,ocr,bank,emit):
                 reason='停滞或视角变化，重新定位'
                 break
             if n<pulse_limit:
-                if observe(ocr,f)[0]=='blocked' or (walking and tutorial(ocr,f)!=original_card):
+                if interrupted(f) if walking else observe(ocr,f)[0]=='blocked':
                     reason='操作中界面变化'
                     break
                 recent=frame(source,f.start)

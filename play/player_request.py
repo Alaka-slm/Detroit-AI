@@ -42,6 +42,9 @@ def decide(server,view,reason,mode,target,seen,journal,meter,source,stop,ocr,nav
     n=journal.reserve()
     log=meter.logger(reason,mode)
     superseded=False
+    # A clear walk may continue until this answer arrives, up to the walk's own limit.
+    if nav.active():
+        nav.thinking.set()
     with ThreadPoolExecutor(max_workers=1,thread_name_prefix='player-decision') as pool:
         future=pool.submit(server.decide,view,deadline,log,reserve=lambda:n,image=image,contract=Contract)
         while not wait([future],timeout=.16).done:

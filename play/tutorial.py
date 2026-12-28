@@ -1,7 +1,9 @@
 """Read the game's tutorial card and execute only clearly scoped controls."""
 import re
+import threading
 import time
 from dataclasses import replace
+from difflib import SequenceMatcher
 from uuid import uuid4
 
 import cv2
@@ -12,9 +14,29 @@ from .formal_policy import Kind
 from .subscription import Pause
 
 
+INSTRUCTIONS = ('按下','按住','连按','连续按','短按','摇杆','操作杆')
+VERBS = ('移动','互动','查看','查询','检视','调查','选择','攻击','躲避','闪避','奔跑','跳跃',
+         '蹲下','推开','拉开','抓住','扫描','切换','确认','取消','瞄准','射击','攀爬','隐藏')
+
+
+def subtitle(ocr, picture):
+    """Spoken-line text from the centred strip at the bottom of the screen."""
+    strip = crop(picture.image, (.18, .80, .82, .955))
+    items = ocr.read(replace(picture, image=strip, origin=(0,0)))[0]
+    width = strip.shape[1]
+    lines = [i['text'] for i in items
+             if abs((i['box'][0]+i['box'][2])/2/width-.5)<.14
+             and len(re.findall(r'[一-龥]', i['text']))>=4]
+    return ''.join(lines)
+
+
 def tutorial(ocr, picture):
     panel = crop(picture.image, (.61, .075, .975, .24))
-    text = read(ocr, replace(picture, image=panel))[0].upper().replace('|', '')
+    return parse(read(ocr, replace(picture, image=panel))[0])
+
+
+def parse(text):
+    text = text.upper().replace('|', '')
     instruction = re.sub(r'[^A-Z0-9一-龥+]', '', text).strip('一')
     if not any(word in instruction for word in ('教学','操作杆','摇杆','按住','连按','连续按','短按')):
         return {}
@@ -37,6 +59,40 @@ def query_trigger(card):
     return keys[0] if len(keys)==1 and keys[0] in text else None
 
 
+def core(card):
+    return re.sub('^教学','',card.get('text','')).strip('一')
+
+
+def readable(card):
+    """A header or a scrap of misread text says nothing about what to press."""
+    return bool(card.get('keys') or card.get('mode') in ('tap','hold','repeat','stick'))
+
+
+def compatible_wording(a, b):
+    """Facts that change the required input must agree, however similar the text."""
+    for find in (lambda t:set(re.findall(r'LT|RT|LB|RB|LS|RS|[ABXY]',t)),
+                 lambda t:set(t.replace('按下','').replace('一下',''))&set('左右上下'),
+                 lambda t:{v for v in VERBS if v in t}):
+        x,y = find(a),find(b)
+        if x and y and x!=y:
+            return False
+    return True
+
+
+def same_prompt(a, b):
+    """The same sentence, allowing for a few misread or missing characters."""
+    if not a or not b:
+        return not a and not b
+    x,y = identity(a),identity(b)
+    if x==y:
+        return True
+    if x.startswith('objective:') and y.startswith('objective:'):
+        return False
+    modes = {a.get('mode','unknown'),b.get('mode','unknown')}-{'unknown'}
+    return (len(modes)<2 and compatible_wording(core(a),core(b))
+            and SequenceMatcher(None,core(a),core(b),autojunk=False).ratio()>=.68)
+
+
 def identity(card):
     """No noisy match can grant a button press. Only query_trigger can do so."""
     if not card:
@@ -50,45 +106,114 @@ def identity(card):
 
 
 class Tutorials:
-    def __init__(self):
+    """Remember prompts already on screen, so a re-read is not a new event.
+
+    The game loop calls update(). The walking watcher only calls changes(), which
+    never learns a new prompt. The loop must still see it and show it to the player.
+    """
+    def __init__(self, clock=time.monotonic):
         self.done=set()
         self.seen=set()
         self.last=''
         self.status='none'
+        self.clock=clock
+        self.known=[]
+        self.unclear=None
+        self.lock=threading.RLock()
 
-    def classify(self,card):
-        key=identity(card)
-        if not key:
-            return 'none'
-        if key in self.done:
-            return 'completed'
-        if key.startswith('objective:'):
-            if key in self.seen:
-                return 'persistent'
-            return 'immediate' if query_trigger(card) else 'information'
-        return 'persistent' if key==self.last else 'new'
+    def recall(self,card):
+        now=self.clock()
+        self.known=[e for e in self.known if e['gone'] is None or now-e['gone']<e['keep']]
+        for e in reversed(self.known):
+            if same_prompt(e['card'],card) and readable(e['card'])==readable(card):
+                return e
+        return None
+
+    def observe(self,card):
+        """Return (kind, remembered prompt). Kinds: none, persistent, unclear, new."""
+        now=self.clock()
+        e=self.recall(card) if card else None
+        kind='persistent' if e else 'new'
+        if not card or readable(card) or e:
+            self.unclear=None
+        else:
+            # A scrap is taken as a misread of the prompt just seen, but not for ever.
+            # A real new prompt gives a readable reading long before this runs out.
+            self.unclear=now if self.unclear is None else self.unclear
+            recent=self.known[-1] if self.known else None
+            if now-self.unclear<(3.5 if recent else .25):
+                kind,e='unclear',recent
+        for old in self.known:
+            if old is not e and old['gone'] is None:
+                old['gone']=now
+        if e:
+            e['gone']=None
+            self.known.remove(e)
+            self.known.append(e)
+        return ('none' if not card else kind),e
+
+    def key(self,card):
+        with self.lock:
+            e=self.recall(card) if card else None
+            return e['key'] if e else identity(card)
+
+    def shown(self,card):
+        """The first clean reading of this prompt, for stable comparisons."""
+        with self.lock:
+            e=self.recall(card) if card else None
+            if card and not e and not readable(card) and self.status=='unclear' and self.known:
+                e=self.known[-1]
+            return e['card'] if e else card
+
+    def texts(self):
+        with self.lock:
+            return [e['card']['text'] for e in self.known]
 
     def update(self,card):
-        self.status=self.classify(card)
-        self.last=identity(card)
-        return self.status
+        with self.lock:
+            kind,e=self.observe(card)
+            key=e['key'] if e else identity(card)
+            if card and kind=='new':
+                # A button prompt that returns is a new request. A stick hint is not.
+                held=card.get('keys') or card.get('mode') in ('tap','hold','repeat')
+                self.known.append(dict(key=key,card=card,gone=None,keep=3. if held else 12.))
+            if key.startswith('objective:'):
+                kind=('completed' if key in self.done else 'persistent' if key in self.seen else
+                      'immediate' if query_trigger(card) else 'information')
+            self.status=kind
+            self.last=key
+            return kind
 
     def benign(self,card):
-        key=identity(card)
+        key=self.key(card)
         return key.startswith('objective:') and (key in self.done or key in self.seen or not query_trigger(card))
 
     def changes(self,initial,card):
-        if not card or self.benign(card):
-            return False
-        return bool(query_trigger(card) or identity(initial)!=identity(card))
+        with self.lock:
+            kind,_=self.observe(card)
+            if not card or self.benign(card):
+                return False
+            if query_trigger(card):
+                return True
+            return kind=='new' and not (initial and same_prompt(initial,card))
 
 
-def extra_instruction(words,card):
+def covered(line,text):
+    """Is this OCR line a part of an instruction that is already known?"""
+    a,b=(re.sub(r'[^A-Z0-9一-龥+]','',t.upper()) for t in (line,text))
+    if not a or not compatible_wording(a,b):
+        return False
+    blocks=SequenceMatcher(None,a,b,autojunk=False).get_matching_blocks()
+    return sum(m.size for m in blocks)>=.68*len(a)
+
+
+def extra_instruction(words,card,known=()):
     # A second prompt outside a repeated objective remains actionable.
-    text=words.replace('|','')
     if identity(card).startswith('objective:'):
-        text=re.sub(r'(按住)?(RT|LT)(以|来)?(查询|查看|显示|检视)[你的当前亻丿小任务]*目标','',text,count=1)
-    return any(k in text for k in ('按下','按住','连按','短按','摇杆','操作杆'))
+        words=re.sub(r'(按住)?\|?(RT|LT)\|?(以|来)?\|?(查询|查看|显示|检视)[你的当前亻丿小任务|]*目标','',words,count=1)
+    texts=[t for t in (card.get('text',''),*known) if t]
+    return any(any(k in line for k in INSTRUCTIONS) and not any(covered(line,t) for t in texts)
+               for line in words.split('|'))
 
 
 def query_objectives(card, source, pad, ocr, journal, stopped, emit):

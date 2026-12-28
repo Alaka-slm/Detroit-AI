@@ -27,7 +27,6 @@ from .vivian_resident import SharedVoice, own_model, short_line, warm_budget
 from .tutorial import tutorial, query_objectives, query_trigger
 from .locomotion import Navigator, NAV, DIRECTIONS
 from .skills import Skills, MOTION, compatible
-from .tutorial import identity
 import wave
 
 
@@ -251,10 +250,16 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
             n,plan=driving_turn
             issued=result['xinput_read']
             progress=skills.finish(plan,result)
+            progress=progress or (result['action']!='LOOK' and result.get('moving',0)>=3
+                                  and result.get('moving_ms',0)>=450
+                                  and result['reason'] in ('expired','interrupted','dialogue','prompt'))
             meter.moving+=result.get('moving_ms',0)/1000
             if n is not None:
                 meter.finish(n,issued,progress,result['reason'])
             gate.record(plan,issued,progress,result['reason'])
+            if result['reason']=='dialogue':
+                # Someone is speaking. Waiting for that is not a failed action.
+                gate.misses=0
             driving_turn=None
             journal.save(feedback=result,actions=journal.data['actions'] | {result['id']:'unconfirmed'},
                          pending='根据新画面判断实际位移与剩余路线')
@@ -302,7 +307,8 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
         card=tutorial(ocr,current)
         kind=nav.tutorials.update(card)
         benign=nav.tutorials.benign(card)
-        obs=Observation.from_frame(current,words,{} if benign else card,nav.revision)
+        shown={} if benign or kind=='unclear' and not nav.tutorials.texts() else nav.tutorials.shown(card)
+        obs=Observation.from_frame(current,words,shown,nav.revision)
         if pending:
             turn,prior,issued,why=pending
             changed,actor,new_text,hint=obs.compare(gate.last)
@@ -311,7 +317,7 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
             meter.finish(turn,issued,progress,why)
             gate.record(prior,issued,progress,why)
             pending=None
-        event_id=identity(card)
+        event_id=last_card if kind=='unclear' else nav.tutorials.key(card)
         if calibration:
             if obs.urgent:
                 collect()
@@ -322,7 +328,7 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
                 benign=True
                 obs.hint=''
         if event_id!=last_card or kind=='immediate':
-            if card and not benign:
+            if card and not benign and kind in ('new','immediate'):
                 collect()
                 skills.cancel()
             emit(event='tutorial_change',card=card,identity=event_id,classification=kind)
@@ -418,16 +424,28 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
                  and (d['direction'] in DIRECTIONS or d['action']=='APPROACH' and d['box'])
                  and (d['action']!='APPROACH' or bool(d['box'])) and mode!='crop'
                  and not journal.data.get('unresolved'))
+        if d['armed'] not in ('NONE',*bank,candidate[1] if candidate else 'NONE'):
+            # No verified icon exists for this key, so it could never fire.
+            d=dict(d,armed='NONE')
+        if d['action']=='MOVE' and d['scene']=='explore' and d['armed']=='NONE':
+            # A short nudge ends before the first step. Use the watched walk instead.
+            d=dict(d,action='WALK')
+            driving=driving or (d['confidence']>=.70 and d['direction'] in DIRECTIONS
+                                and mode!='crop' and not journal.data.get('unresolved'))
         if nav.worker:
-            changed=delta(current,frame(source))>16 or nav.alert or nav.revision!=obs.camera
-            if (nav.active() and not changed and driving and d['action']!='APPROACH'
-                    and not obs.urgent and compatible(d,mode)
-                    and not d.get('candidates') and not driving_turn[1].get('target')
-                    and d.get('skill','AUTO') in ('AUTO','Walk','ExploreRoom')
-                    and nav.phase=='walk' and nav.deadline-time.perf_counter()>.35):
+            # Walking changes the view by itself. Only a cut or an alert makes it a new place.
+            broken=nav.alert or nav.revision!=obs.camera
+            moved=delta(current,frame(source))>16
+            changed=broken or moved and not nav.healthy()
+            simple=(d['action']!='APPROACH' and not d.get('candidates') and not driving_turn[1].get('target')
+                    and d.get('skill','AUTO') in ('AUTO','Walk','ExploreRoom'))
+            # An old view cannot place a target precisely, but its direction still applies.
+            if (nav.active() and not changed and driving and (simple or moved)
+                    and d['direction'] in DIRECTIONS and not obs.urgent and compatible(d,mode)
+                    and nav.phase=='walk' and nav.deadline-time.perf_counter()>.12):
                 if turn in meter.pending:
                     meter.pending[turn]['steering']=True
-                nav.turn_update=(turn,DIRECTIONS[d['direction']])
+                nav.renew(turn,d['direction'],current)
                 emit(event='steering_update',turn=turn,direction=d['direction'],latency=lag)
                 continue
             collect()
@@ -509,7 +527,7 @@ def _loop(source,controller,journal,server,ocr,stop,emit,settings,work,nav,meter
         if d['action']=='EXPLORE':
             d=dict(d,action='WALK')
         try:
-            why=execute(d,current,source,controller,journal,stop,ocr,bank,emit)
+            why=execute(d,current,source,controller,journal,stop,ocr,bank,emit,book=nav.tutorials)
         except RuntimeError as exc:
             if str(exc) not in ('stale or unauthorized action','invalid_hint','QTE expired') or stop():
                 raise
