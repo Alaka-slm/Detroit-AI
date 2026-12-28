@@ -22,10 +22,21 @@ def input_tick():
     return info.tick if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)) else None
 
 
+NO_WINDOW=(0,None,None,None,None)
+
+
 def foreground():
+    """Describe the front window. NO_WINDOW never equals the game, so it counts as focus lost."""
     hwnd=win32gui.GetForegroundWindow()
+    if not hwnd:
+        # Windows reports no front window for a moment while it switches between two.
+        return NO_WINDOW
     try:
-        pid=win32process.GetWindowThreadProcessId(hwnd)[1]
+        thread,pid=win32process.GetWindowThreadProcessId(hwnd)
+        if not thread:
+            # The window has just closed. pywin32 does not raise here: it returns
+            # thread 0 and leaves the pid uninitialised (seen as -3907472).
+            return NO_WINDOW
         proc=psutil.Process(pid)
         return hwnd,pid,proc.create_time(),proc.name(),win32gui.GetClassName(hwnd)
     except (psutil.Error,win32gui.error):
@@ -44,6 +55,7 @@ class FocusTrace:
         self.generation=0
         self.recovery=None
         self.stage='initial'
+        self.fault=None
         self.parent=os.getpid()
 
     def register_helper(self,hwnd):
@@ -116,8 +128,14 @@ class FocusTrace:
         raise Pause('接管已停止或游戏窗口已关闭')
 
     def watch(self):
-        while not self.done.wait(.02):
-            self.sample()
+        try:
+            while not self.done.wait(.02):
+                self.sample()
+        except Exception as exc:
+            self.fault=exc
+            # Every controller checks this flag about every 5 ms and lets go of the sticks.
+            self.source.closed.set()
+            self.emit(event='focus_watch_fault',error=repr(exc))
 
     def __enter__(self):
         self.sample()
@@ -128,3 +146,5 @@ class FocusTrace:
     def __exit__(self,*_):
         self.done.set()
         self.worker.join()
+        if self.fault:
+            raise RuntimeError('监视窗口的部分出错，已松开摇杆并停止') from self.fault

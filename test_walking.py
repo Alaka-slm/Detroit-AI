@@ -256,5 +256,100 @@ class ManualTest(unittest.TestCase):
                 self.exercise(Slow(.3))
 
 
+class WindowWatch(unittest.TestCase):
+    """The part that watches which window is in front."""
+    def test_no_front_window_is_not_an_error(self):
+        from play import formal_focus as focus
+        with patch.object(focus.win32gui,'GetForegroundWindow',return_value=0):
+            self.assertEqual(focus.foreground(),focus.NO_WINDOW)
+        # A handle that no longer exists, answered by the real Windows call.
+        with patch.object(focus.win32gui,'GetForegroundWindow',return_value=0x7fffffff):
+            self.assertEqual(focus.foreground(),focus.NO_WINDOW)
+        with patch.object(focus.win32gui,'GetForegroundWindow',return_value=77), \
+                patch.object(focus.win32process,'GetWindowThreadProcessId',return_value=(0,-3907472)):
+            self.assertEqual(focus.foreground(),focus.NO_WINDOW)
+
+    def test_an_unknown_error_is_not_hidden(self):
+        from play import formal_focus as focus
+        with patch.object(focus.win32gui,'GetForegroundWindow',return_value=77), \
+                patch.object(focus.win32process,'GetWindowThreadProcessId',return_value=(5,-3)):
+            with self.assertRaises(ValueError):
+                focus.foreground()
+
+    def walk(self,during,latched=lambda:False):
+        """A manual test with the real window watcher beside it. during(trace) runs after 1.5 s."""
+        from play import formal_focus as focus, walk_test
+        world=Slow(.3)
+        world.hwnd=77
+        said,events,at=[],[],[]
+        reply=[lambda:(77,1,1.,'game','Renderer')]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp, \
+                patch.object(focus,'foreground',side_effect=lambda:reply[0]()):
+            root=Path(tmp)
+            trace=focus.FocusTrace(world,lambda **row:events.append(row))
+            error=None
+            try:
+                with sandbox(root,world,Offline(),[]), trace, Controller(world,latched,root/'stop') as pad:
+                    def lost():
+                        return latched() or not pad.valid()
+                    def act():
+                        time.sleep(1.5)
+                        at.append(time.perf_counter())
+                        during(trace,reply)
+                    threading.Thread(target=act,daemon=True).start()
+                    nav=Navigator(world,pad,lost,lambda **x:None,ocr_factory=Screen())
+                    done=walk_test.exercise(world,pad,nav,lost,said.append,rest=.1,
+                                            cause=lambda:'监视窗口的部分出错' if trace.fault else None)
+                    self.assertFalse(done)
+                    self.assertTrue(walk_test.centred(pad))
+            except RuntimeError as exc:
+                error=exc
+        self.assertEqual(world.state,NEUTRAL)
+        return released(world)-at[0],said,events,error
+
+    def test_a_broken_watcher_stops_everything(self):
+        def broken():
+            raise ValueError('watch broke')
+        delay,said,events,error=self.walk(lambda trace,reply:reply.__setitem__(0,broken))
+        self.assertLess(delay,.15)
+        self.assertIn('监视窗口的部分出错',said[-1])
+        self.assertTrue(any(e.get('event')=='focus_watch_fault' for e in events))
+        self.assertIn('监视窗口',str(error))
+        self.assertIsInstance(error.__cause__,ValueError)
+
+    def test_f12_works_without_the_watcher(self):
+        pressed=threading.Event()
+        def during(trace,reply):
+            # The watcher is gone without a word. F12 must not depend on it.
+            trace.done.set()
+            trace.worker.join()
+            pressed.set()
+        delay,_,_,error=self.walk(during,latched=pressed.is_set)
+        self.assertLess(delay,.15)
+        self.assertIsNone(error)
+
+
+class Evidence(unittest.TestCase):
+    def test_every_stop_keeps_pictures_and_text(self):
+        import json
+        from play import walk_test
+        world,screen=Slow(.3),Screen()
+        said,events=[],[]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            root=Path(tmp)
+            with sandbox(root,world,Offline(),[]), Controller(world,lambda:False,root/'stop') as pad:
+                nav=Navigator(world,pad,lambda:not pad.valid(),lambda **x:None,ocr_factory=screen)
+                threading.Timer(1.5,lambda:setattr(screen,'prompt',STICK)).start()
+                record=walk_test.Record(root,lambda **row:events.append(row))
+                self.assertFalse(walk_test.exercise(world,pad,nav,lambda:False,said.append,record=record))
+            for name in ('start','last','stop'):
+                self.assertGreater((root/f'step1-{name}.jpg').stat().st_size,10000)
+            text=(root/'停下记录.txt').read_text('utf8')
+        before,after=text.split('最后一次识字')
+        self.assertNotIn(STICK,before.split('起步前')[1])
+        self.assertIn(STICK,after)
+        json.dumps(events,default=float)
+
+
 if __name__=='__main__':
     unittest.main()

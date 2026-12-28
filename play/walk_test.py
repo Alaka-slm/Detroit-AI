@@ -5,6 +5,8 @@ import sys
 import threading
 import time
 
+import cv2
+
 from adapt.menu import LocalOCR, Source, emergency, frame
 from adapt.saves import PRIVATE, stamp
 from controller.actions import NEUTRAL
@@ -38,22 +40,65 @@ def centred(pad):
     return pad.read(pad.slot)[0]==1167  # A detached pad cannot hold a stick.
 
 
-def exercise(source,pad,nav,stop,say,rest=1.):
+class Record:
+    """Keep the full pictures and the text behind every stop."""
+    PICTURES=(('start','起步前'),('last','最后一次识字'))
+
+    def __init__(self,folder,emit):
+        self.folder,self.emit=folder,emit
+
+    def save(self,step,name,nav):
+        result=nav.result or {}
+        lines=[f"第 {step} 步 {name}",f"结束原因：{result.get('reason')}",f"触发内容：{nav.alert}"]
+        for key,label in self.PICTURES:
+            row=nav.readings.get(key)
+            if not row:
+                lines.append(label+'：没有')
+                continue
+            file=self.picture(step,key,row['frame'])
+            lines+=[f"{label}：{file}",f"  右上角原文：{row['corner']!r}",f"  右上角判断：{row['card'].get('text','')!r}",
+                    f"  字幕：{row['line']!r}",f"  全屏文字：{row['words']!r}"]
+            self.emit(event='reading',step=step,when=key,frame=row['frame'].number,file=file,corner=row['corner'],
+                      card=row['card'],line=row['line'],words=row['words'])
+        if nav.last_frame is not None:
+            lines.append('停下时：'+self.picture(step,'stop',nav.last_frame))
+        self.emit(event='step_stop',step=step,name=name,reason=result.get('reason'),alert=nav.alert)
+        with (self.folder/'停下记录.txt').open('a',encoding='utf8') as file:
+            file.write('\n'.join(lines)+'\n\n')
+
+    def picture(self,step,key,f):
+        file=f'step{step}-{key}.jpg'
+        (self.folder/file).write_bytes(cv2.imencode('.jpg',f.image,[cv2.IMWRITE_JPEG_QUALITY,92])[1].tobytes())
+        return file
+
+
+def exercise(source,pad,nav,stop,say,rest=1.,record=None,cause=lambda:None):
     """Return True when every step ran for its full time. The sticks are released on every path."""
     try:
         for i,(name,action,direction,seconds) in enumerate(STEPS):
             if stop():
-                say(name+'：没有开始，'+WHY['interlock'])
+                say(name+'：没有开始，'+(cause() or WHY['interlock']))
                 return False
             nav.start(dict(action=action,direction=direction,confidence=.9,box=[],armed='NONE',
                            spatial=True,skill='Walk' if action=='WALK' else 'LookAround'),
                       frame(source),i+1,seconds=seconds)
             nav.worker.join()
-            nav.halt()
+            # The sticks are already released here, so saving cannot prolong a walk.
+            if record:
+                record.save(i+1,name,nav)
             r=nav.result
-            say(f"{name}：{r['ms']/1000:.1f} 秒，{WHY.get(r['reason'],r['reason'])}"
+            why=WHY.get(r['reason'],r['reason'])
+            if nav.alert and nav.alert[0]=='ocr_error':
+                why='电脑读屏幕文字时出错'
+            elif r['reason'] in ('interlock','interrupted','fault'):
+                why=cause() or why
+            say(f"{name}：{r['ms']/1000:.1f} 秒，{why}"
                 +(f"，约 {r['first_motion_ms']/1000:.1f} 秒后画面开始移动"
                   if action=='WALK' and 'first_motion_ms' in r else ''))
+            if r['reason']=='fault' and cause():
+                nav.fault=None
+                return False
+            nav.halt()
             if r['reason']!='expired':
                 return False
             if not centred(pad):
@@ -117,12 +162,20 @@ def run(say):
             time.sleep(1.5)
         elif state!='unknown':
             raise Pause('请先进入能自由走动的画面，不要停在菜单')
+        def cause():
+            if trace.fault:
+                return '监视窗口的部分出错'
+            if LATCH.exists():
+                return '按了 F12'
+            if not source.focused():
+                return '游戏不在最前面'
         nav=Navigator(source,pad,lost,emit,folder)
         done=False
         try:
-            done=exercise(source,pad,nav,lost,tell)
+            done=exercise(source,pad,nav,lost,tell,record=Record(folder,emit),cause=cause)
         finally:
             tell('摇杆已归零' if centred(pad) else '警告：没有确认摇杆归零，请按 F12')
+        tell('每次停下的截图和文字在：'+str(folder))
         tell('测试完成：两次走路都走满了 5 秒' if done else '测试没有全部走完，原因见上面')
     return done
 

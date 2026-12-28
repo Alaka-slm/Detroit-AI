@@ -11,7 +11,7 @@ from adapt.menu import frame, read, LocalOCR
 from controller.actions import State, polar
 from .formal_actions import DIRECTIONS, blocked, delta, ReflexWindow
 from .formal_actions import SPATIAL_TASK
-from .tutorial import tutorial, Tutorials, extra_instruction, readable, subtitle, INSTRUCTIONS
+from .tutorial import corner, parse, tutorial, Tutorials, extra_instruction, readable, subtitle, INSTRUCTIONS
 from .decision_events import urgent
 
 clock=time.perf_counter
@@ -123,6 +123,8 @@ class Navigator:
         self.thinking=threading.Event()
         self.progress_at=None
         self.phase='idle'
+        # The picture and text behind the start and the latest check, for later review.
+        self.readings={}
 
     def active(self):
         return self.worker is not None and self.worker.is_alive()
@@ -164,6 +166,7 @@ class Navigator:
         self.result=self.track={}
         self.alert=self.turn_update=None
         self.steer_results={}
+        self.readings={}
         self.cancel.clear()
         self.start_time=clock()
         self.progress_at=None
@@ -184,12 +187,15 @@ class Navigator:
                 f=self.source.latest
                 if f is None:
                     return
-                card=tutorial(ocr,f)
+                raw=corner(ocr,f)
+                card=parse(raw)
                 line=subtitle(ocr,f)
+                self.readings['last']=dict(frame=f,corner=raw,card=card,line=line,words='')
                 if line:
                     self.alert=('dialogue',line[:100])
                     return
                 words=read(ocr,f)[0]
+                self.readings['last']=dict(frame=f,corner=raw,card=card,line=line,words=words)
                 self.checked=f.start
                 if urgent(words) or blocked(words) or self.tutorials.changes(self.card,card):
                     self.alert=('prompt',card)
@@ -222,8 +228,10 @@ class Navigator:
             before=tutorial(ocr,seen)
             self.shown_text=[t for t in [before.get('text',''),*read(ocr,seen)[0].split('|')]
                              if any(k in t for k in INSTRUCTIONS)]
-            self.card=tutorial(ocr,f)
+            raw=corner(ocr,f)
+            self.card=parse(raw)
             words=read(ocr,f)[0]
+            self.readings['start']=dict(frame=f,corner=raw,card=self.card,line='',words=words)
             if blocked(words) or urgent(words):
                 why='sensitive_screen'
                 return

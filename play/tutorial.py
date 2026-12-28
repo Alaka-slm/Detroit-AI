@@ -30,9 +30,17 @@ def subtitle(ocr, picture):
     return ''.join(lines)
 
 
+# Where the game shows its button prompts.
+PANEL = (.61, .075, .975, .24)
+
+
+def corner(ocr, picture):
+    """The untouched text of that area."""
+    return read(ocr, replace(picture, image=crop(picture.image, PANEL)))[0]
+
+
 def tutorial(ocr, picture):
-    panel = crop(picture.image, (.61, .075, .975, .24))
-    return parse(read(ocr, replace(picture, image=panel))[0])
+    return parse(corner(ocr, picture))
 
 
 def parse(text):
