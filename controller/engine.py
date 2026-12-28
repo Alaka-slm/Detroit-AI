@@ -56,6 +56,9 @@ class Engine:
         now = self.clock()
         if self._check(now) and self.armed_at <= received <= now:
             self.lease = max(self.lease, received + LEASE)
+            pulse = getattr(self.backend,'pulse',None)
+            if pulse is not None:
+                pulse(self.output_deadline())
 
     def stop(self, reason):
         self.armed = False
@@ -92,11 +95,20 @@ class Engine:
 
     def _write_backend(self, value):
         try:
+            prepare = getattr(self.backend,'prepare',None)
+            if prepare is not None:
+                prepare(self.output_deadline())
             self.backend.write(value)
         except Exception:
             self.stop("device_write_failed")
             raise
         self.state = value
+
+    def output_deadline(self):
+        if self.active is None or self.active.index>=len(self.active.command.steps):
+            return None
+        step = self.active.command.steps[self.active.index]
+        return min(self.active.expires,self.active.started_ns/1e9+step.duration/1000)
 
     def _write(self, value):
         active = self.active
@@ -112,7 +124,7 @@ class Engine:
                 self.active = None
                 self.last_result = "cancelled"
 
-    def submit(self, command, received):
+    def submit(self, command, received, *, renew=None):
         now = self.clock()
         if not self._check(now):
             raise ValueError("controller locked")
@@ -123,9 +135,18 @@ class Engine:
             raise ValueError("expired or future command")
         if command.issued_ms <= self.last_issued:
             raise ValueError("command timestamp must strictly increase")
-        if self.active and (self.active.command.priority == "qte" or command.priority != "qte"):
+        if renew is not None:
+            # Only the current owner of a live, short stick lease may steer in place.
+            if (not self.active or self.active.command.id != renew or
+                    self.active.command.priority != 'normal' or command.priority != 'normal' or
+                    not renew.startswith('nav-') or not command.id.startswith('nav-') or
+                    any(len(c.steps)!=1 or c.steps[0].duration>150 or c.steps[0].kind!='hold'
+                        or c.steps[0].target.buttons or c.steps[0].target.lt or c.steps[0].target.rt
+                        for c in (command,self.active.command))):
+                raise ValueError('lost stick lease')
+        elif self.active and (self.active.command.priority == "qte" or command.priority != "qte"):
             raise ValueError("busy")
-        if self.active:
+        elif self.active:
             self._write(NEUTRAL)
             if not self.armed:
                 raise ValueError("controller locked during interruption")

@@ -141,7 +141,7 @@ def probe(s,ocr,op,row):
             if state!=NEUTRAL and (not valid() or key() or LOCK.exists()):
                 raise RuntimeError('output interlock')
             super().write(state)
-    pad=GuardedXbox(reader,lambda:valid() and not key())
+    pad=GuardedXbox(reader,lambda:valid() and not key(),hwnd=s.hwnd)
     engine=Engine(pad,valid,key)
     lock=threading.RLock()
     def supervise():
@@ -151,14 +151,11 @@ def probe(s,ocr,op,row):
                     engine.tick()
     watcher=threading.Thread(target=supervise,daemon=True)
     try:
-        if any(reader.next(2)['code']!=1167 for _ in range(4)):
-            raise RuntimeError('other XInput device present')
         if Path(s.process.exe())!=GAME or not valid():
             raise RuntimeError('identity or focus')
         engine.arm()
         watcher.start()
-        p=reader.expect(lambda x:not x['code'] and values(x)==ZERO,timeout=.32)
-        reader.slot=p['slot']
+        reader.slot=pad.slot
         row['slot']=reader.slot
         for _ in range(145 if op in ('scroll_video','keyboard_back','controls','audio') else 35):
             with lock:
@@ -288,7 +285,7 @@ def probe(s,ocr,op,row):
                     row['neutral_ms']=(neutral-row.get('fault',t))*1000
     if s.focused() and not emergency():
         after=frame(s,clock()+.55)
-        row['detached_frame']=save(after.image,op+'_detached').name
+        row['after_release_frame']=save(after.image,op+'_released').name
         cv2.imwrite(str(OUT/'preview.jpg'),cv2.resize(after.image,(960,540)))
 
 

@@ -7,7 +7,8 @@ from queue import Empty, Full
 import time
 
 from .actions import parse_action
-from .backends import KeyboardMouse, Simulated, Xbox
+from .backends import KeyboardMouse, Simulated
+from .resident_client import ResidentXbox
 from .engine import Engine, LEASE, TICK
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -56,7 +57,8 @@ def run_worker(mode, target, commands, urgent, feedback, safety, ready, stopped,
                 and parent.is_alive() and target.foreground())
 
     backend = {"sim": Simulated, "keys": lambda: KeyboardMouse(target),
-               "xbox": lambda: Xbox(lambda: output_allowed() and not emergency())}[mode]()
+               "xbox": lambda: ResidentXbox(lambda: output_allowed() and not emergency(),
+                                             hwnd=target.root,fixture=target.token)}[mode]()
     engine = Engine(backend, output_allowed, emergency)
     feedback.cancel_join_thread()
     block_commands = False

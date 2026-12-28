@@ -26,6 +26,7 @@ def resources(free_mib, cpu, voice_loaded=False):
 
 
 class Kind(Enum):
+    QTE = 'qte'
     MOVEMENT = 'movement'
     CHOICE = 'choice'
     CONFIRM = 'confirm'

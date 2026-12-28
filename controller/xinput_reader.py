@@ -21,8 +21,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=0, help="0 = one scan")
     parser.add_argument("--slot", type=int, choices=range(4))
     args = parser.parse_args()
-    if not 0 <= args.seconds <= 120:
-        parser.error("duration must be 0–120 s")
+    if not 0 <= args.seconds <= 600:
+        parser.error("duration must be 0–600 s")
     get = ct.WinDLL("xinput1_4").XInputGetState
     get.argtypes = (ct.c_uint32, ct.POINTER(Packet))
     get.restype = ct.c_uint32

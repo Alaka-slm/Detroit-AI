@@ -10,6 +10,7 @@ import time
 
 from commentary.codex_probe import subscription_environment
 from .ownership import bind
+from .player_cost import usage_delta
 
 ROOT = Path(__file__).resolve().parents[1]/'phase8-results'
 PERSONA = Path(__file__).with_name('player.md').read_text(encoding='utf8')
@@ -36,20 +37,43 @@ class Pause(RuntimeError):
 
 
 def quota(snapshot):
-    limits = snapshot.get('rateLimits') or {}
+    limits = (snapshot.get('rateLimitsByLimitId') or {}).get('codex') or snapshot.get('rateLimits') or {}
     out = {'ordinary':snapshot.get('ordinaryUsageAllowed')}
+    credits = limits.get('credits') or {}
+    out['credits_available'] = credits.get('hasCredits')
+    out['rate_limit_reached_type'] = limits.get('rateLimitReachedType')
+    out['spend_control_reached'] = limits.get('spendControlReached')
     for k in ('primary','secondary'):
         window = limits.get(k)
-        if window:
+        if window is not None:
+            if not isinstance(window,dict):
+                raise Pause('quota_unknown')
             out[k] = {key:window.get(key) for key in ('usedPercent','windowDurationMins','resetsAt')}
     return out
 
 
+def remaining(window):
+    used = window.get('usedPercent') if isinstance(window,dict) else None
+    if type(used) not in (int,float) or not math.isfinite(used) or not 0<=used<=100:
+        raise Pause('quota_unknown')
+    return 100-used
+
+
 def guard(q):
-    seen = [q[k]['usedPercent'] for k in ('primary','secondary') if k in q]
-    if q.get('ordinary') is False or not seen or any(
-            type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<100-RESERVE for v in seen):
-        raise Pause('quota_reserve' if seen else 'quota_unknown')
+    if not all(k in q for k in ('primary','secondary')):
+        raise Pause('quota_unknown')
+    primary,weekly = (remaining(q[k]) for k in ('primary','secondary'))
+    if weekly <= RESERVE:
+        raise Pause('quota_reserve')
+    if primary >= RESERVE and q.get('ordinary') is True:
+        return
+    if 0 < primary < RESERVE:
+        raise Pause('quota_reserve')
+    if (primary == 0 and q.get('ordinary') is False and
+            q.get('rate_limit_reached_type') == 'rate_limit_reached' and
+            q.get('credits_available') is True and q.get('spend_control_reached') is False):
+        return
+    raise Pause('quota_unknown')
 
 
 def allocate(path,cap=CAP):
@@ -77,6 +101,10 @@ class Server:
         self.meta={'quota':{}}
         self.proc=None
         self.thread=None
+        self.previous_usage=None
+        self.interrupt=threading.Event()
+        self.active_turn=None
+        self.interrupt_sent=False
 
     def __enter__(self):
         cli,env=subscription_environment()
@@ -130,6 +158,11 @@ class Server:
         while time.perf_counter()<deadline:
             if self.stop():
                 raise Pause('cancelled')
+            if self.active_turn and self.interrupt.is_set() and not self.interrupt_sent:
+                self.seq+=1
+                self.send(dict(method='turn/interrupt',id=self.seq,
+                               params=dict(threadId=self.thread,turnId=self.active_turn)))
+                self.interrupt_sent=True
             try:
                 m=self.inbox.get(timeout=.1)
             except queue.Empty:
@@ -160,8 +193,8 @@ class Server:
                     raise Pause(method+'_failed_'+str(m['error'].get('code')))
                 return m['result']
 
-    def refresh(self):
-        self.meta['quota']=quota(self.rpc('account/rateLimits/read',{'excludeResetCreditDetails':True}))
+    def refresh(self,deadline=None):
+        self.meta['quota']=quota(self.rpc('account/rateLimits/read',{'excludeResetCreditDetails':False},deadline))
         return self.meta['quota']
 
     def start(self, instructions=PERSONA, efforts=('none','low')):
@@ -178,6 +211,7 @@ class Server:
              sandbox='read-only',approvalPolicy='never',ephemeral=True,baseInstructions=instructions,
              config={'model_reasoning_effort':self.effort,'web_search':'disabled'}))
         self.thread=result['thread']['id']
+        self.previous_usage=None
         self.meta.update(model=result['model'],provider=result['modelProvider'],
                          effort=result.get('reasoningEffort'),sandbox=result['sandbox']['type'],
                          effortOptions=levels,requested=self.effort)
@@ -185,24 +219,46 @@ class Server:
                 or result.get('reasoningEffort')!=self.effort):
             raise Pause('thread_configuration_mismatch')
 
-    def decide(self,view,deadline,log,*,reserve=None,image=None):
-        guard(self.refresh())
+    def decide(self,view,deadline,log,*,reserve=None,image=None,contract=None):
         end=min(deadline,time.perf_counter()+30)
+        guard(self.refresh(end))
+        if self.interrupt.is_set():
+            raise Pause('superseded')
         if self.stop() or end-time.perf_counter()<.4:
             raise Pause('expired')
         schema=dict(type='object',required=list(FIELDS),additionalProperties=False,
                     properties={k:{'type':'string'} for k in FIELDS})
         schema['properties']['action']['enum']=list(view['options'])
+        if contract is not None:
+            schema=contract.schema
         n=allocate(ROOT/'stage8a-budget.sqlite3') if reserve is None else reserve()
         start=time.perf_counter()
         log('request',n=n,model=MODEL,effort=self.effort,quota=self.meta['quota'],view=view)
+        self.usage_event={}
+        self.interrupt_sent=False
+        try:
+            answer,p=self._turn(view,image,schema,end,contract)
+        except Exception as exc:
+            usage,self.previous_usage=usage_delta(self.usage_event,self.previous_usage)
+            log('failure',n=n,elapsed=time.perf_counter()-start,usage=usage,error=type(exc).__name__)
+            raise
+        finally:
+            self.active_turn=None
+        elapsed=time.perf_counter()-start
+        usage,self.previous_usage=usage_delta(self.usage_event,self.previous_usage)
+        log('reply',n=n,elapsed=elapsed,usage=usage,answer=answer,quota=self.meta['quota'],
+            model=MODEL,effort=self.effort,server_ms=p['turn'].get('durationMs'))
+        guard(self.meta['quota'])
+        return answer,elapsed
+
+    def _turn(self,view,image,schema,end,contract):
         inputs=[dict(type='text',text=json.dumps(view,ensure_ascii=False,separators=(',',':')))]
         if image is not None:
             inputs.append(dict(type='localImage',path=str(image)))
         turn=self.rpc('turn/start',dict(threadId=self.thread,model=MODEL,effort=self.effort,
                       approvalPolicy='never',outputSchema=schema,input=inputs),end)['turn']['id']
         msg=None
-        usage=None
+        self.active_turn=turn
         while True:
             m=self.recv(end)
             event=m.get('method')
@@ -212,21 +268,23 @@ class Server:
             if event=='model/rerouted':
                 raise Pause('model_rerouted')
             if event=='thread/tokenUsage/updated':
-                usage=p['tokenUsage']['last']
+                if p.get('turnId')==turn and isinstance(p.get('tokenUsage'),dict):
+                    self.usage_event=p['tokenUsage']
             if event=='item/completed' and p['item']['type']=='agentMessage':
                 msg=p['item']['text']
             if event=='error' and not p.get('willRetry'):
                 raise Pause('subscription_or_network_error')
             if event=='turn/completed' and p['turn']['id']==turn:
+                if self.interrupt_sent and p['turn']['status'] in ('interrupted','completed'):
+                    raise Pause('superseded')
                 if p['turn']['status']!='completed':
                     raise Pause('turn_'+p['turn']['status'])
                 break
-        elapsed=time.perf_counter()-start
-        answer=validate(msg,view['options'])
-        log('reply',n=n,elapsed=elapsed,usage=usage,answer=answer,quota=self.meta['quota'],
-            model=MODEL,effort=self.effort,server_ms=p['turn'].get('durationMs'))
-        guard(self.meta['quota'])
-        return answer,elapsed
+        answer=contract.parse(msg) if contract is not None else validate(msg,view['options'])
+        return answer,p
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
 
     def close(self):
         if self.proc:

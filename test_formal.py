@@ -3,6 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
+import queue
+import time
 
 import numpy as np
 
@@ -14,6 +16,32 @@ from play.subscription import guard, Pause
 
 
 class FormalSafety(TestCase):
+    def test_vivian_warm_budget_keeps_margin_over_emergency_line(self):
+        from play.vivian_resident import warm_budget, short_line
+        self.assertEqual(warm_budget(923,20),0)
+        self.assertEqual(warm_budget(1100,20),86)
+        self.assertEqual(warm_budget(1100,20,150),0)
+        self.assertEqual(warm_budget(3000,20),160)
+        self.assertEqual(warm_budget(5000,78),0)
+        self.assertEqual(short_line('看见了。然后再看看这附近。'),'看见了。')
+
+    def test_voice_reuses_preloaded_service_without_owning_it(self):
+        from play.formal import speech_worker
+        line = queue.Queue()
+        line.put(('新的解说',time.monotonic()+5,lambda:True))
+        resident = Mock()
+        resident.generate.return_value = (b'audio',{})
+        output = Mock()
+        with patch('play.formal.SharedVoice.discover',return_value=resident), \
+                patch('play.formal.Resident') as cold_start, \
+                patch('play.formal.psutil.virtual_memory',return_value=Mock(available=3200*2**20)), \
+                patch('play.formal.psutil.cpu_percent',return_value=10):
+            speech_worker(line,lambda:output.play.called,lambda:(True,.35,30),Mock(),output)
+        resident.generate.assert_called_once_with('新的解说',max_tokens=160)
+        output.play.assert_called_once()
+        resident.close.assert_not_called()
+        cold_start.assert_not_called()
+
     def test_resume_retains_pending_and_refuses_repeat(self):
         with TemporaryDirectory(dir=ROOT) as home, patch('adapt.isolation.PRIVATE',Path(home)):
             uid=fresh('formal')
@@ -60,10 +88,10 @@ class FormalSafety(TestCase):
             self.assertIn('未确认' if expiry else '已确认',result)
 
     def test_quota_windows(self):
-        for p,s in [(95,10),(10,95),(float('nan'),5),(False,90),(-1,5)]:
+        for p,s in [(96,10),(10,95),(float('nan'),5),(False,90),(-1,5)]:
             with self.assertRaises(Pause):
                 guard({'ordinary': True,'primary':{'usedPercent':p},'secondary':{'usedPercent':s}})
-        guard({'ordinary':True,'primary':{'usedPercent':94.9}})
+        guard({'ordinary':True,'primary':{'usedPercent':95},'secondary':{'usedPercent':10}})
 
     def test_resources_and_cadence(self):
         self.assertFalse(resources(4910,45).dynamic_voice)

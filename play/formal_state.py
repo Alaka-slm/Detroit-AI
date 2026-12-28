@@ -7,13 +7,14 @@ from pathlib import Path
 from adapt.isolation import directory, fresh, scoped
 from adapt.menu import OUT
 from adapt.saves import PRIVATE, plain, digest, dry_run
-from play.subscription import Server, MODEL, guard, Pause
+from play.subscription import Server, MODEL, guard, quota
 
 BACKUP_ID = '20261228-045231-009167+0800'
 BACKUP_SHA = '7f83fa9689f48e89b305821116f653e857b44b0f049182e4e4b83fe55668874e'
 PERSONA = Path(__file__).with_name('formal_player.md').read_text(encoding='utf8')
 LATCH = OUT/'F12.lock'
 PLAYER = PRIVATE/'formal/active.json'
+PREPARED = PRIVATE/'formal/prepared.json'
 
 
 def backup_check():
@@ -26,6 +27,8 @@ def backup_check():
 def memory_counts():
     counts = [0,0,0]
     for path in directory('formal').glob('*/memory.sqlite3'):
+        if (PLAYER.parent/'archived'/(path.parent.name+'.json')).is_file():
+            continue
         with contextlib.closing(sqlite3.connect(plain(path).as_uri()+'?mode=ro',uri=True)) as db:
             for i,table in enumerate(('memory','revision','checkpoint')):
                 counts[i] += db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
@@ -36,6 +39,57 @@ def session_id():
     if not PLAYER.exists():
         return None
     return json.loads(plain(PLAYER).read_text(encoding='utf8'))['session']
+
+
+def prepared_id():
+    if not PREPARED.exists():
+        return None
+    return json.loads(plain(PREPARED).read_text(encoding='utf8'))['session']
+
+
+def prepare_new_session():
+    """Create a fresh database whose contents stay separate from the active playthrough."""
+    uid = prepared_id()
+    if uid is None:
+        uid = fresh('formal')
+        with plain(PREPARED).open('x',encoding='utf8') as file:
+            json.dump({'session':uid},file)
+    with scoped('formal',uid) as mem:
+        if any(mem.db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+               for table in ('memory','revision','checkpoint')):
+            raise RuntimeError('prepared database is not empty')
+    return uid
+
+
+def activate_prepared(uid):
+    if session_id() or prepared_id()!=uid:
+        raise RuntimeError('formal startup pointer changed')
+    # On Windows rename refuses an existing destination.
+    plain(PREPARED).rename(plain(PLAYER))
+
+
+def archive_calibration_session():
+    """Archive the active pointer while preserving the scoped database in place."""
+    import os
+    from uuid import UUID
+    uid = session_id()
+    if not uid:
+        return None
+    if UUID(uid).hex != uid:
+        raise ValueError('invalid formal session')
+    with scoped('formal',uid) as mem:
+        if mem.db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+            raise RuntimeError('formal memory integrity check failed')
+        mem.db.execute('PRAGMA wal_checkpoint(FULL)')
+    archive=plain(PLAYER.parent/'archived')
+    archive.mkdir(parents=True,exist_ok=True)
+    destination=plain(archive/(uid+'.json'))
+    with destination.open('x',encoding='utf8') as file:
+        json.dump({'session':uid,'reason':'technical_calibration'},file)
+        file.flush()
+        os.fsync(file.fileno())
+    PLAYER.unlink()
+    return uid
 
 
 def select(mode):
@@ -55,7 +109,7 @@ def quota_status(stop):
         detail=server.rpc('account/rateLimits/read',{'excludeResetCreditDetails':False})
         limits=(detail.get('rateLimitsByLimitId') or {}).get('codex') or detail.get('rateLimits') or {}
         credits=limits.get('credits') or {}
-        snapshot=dict(server.meta['quota'])
+        snapshot=quota(detail)
         if type(credits.get('hasCredits')) is bool:
             snapshot['credits_available']=credits['hasCredits']
         listed = server.rpc('model/list',dict(limit=100,includeHidden=True))['data']
@@ -67,9 +121,12 @@ def quota_status(stop):
 @contextlib.contextmanager
 def connect(uid,stop):
     cwd = plain(directory('formal')/uid/'empty-player')
-    with scoped('formal',uid) as mem, Server(stop,workspace=cwd) as server:
+    from .formal_actions import TASK
+    from .locomotion import GUIDE
+    from .player_backend import backend
+    with scoped('formal',uid) as mem, backend(stop,cwd) as server:
         guard(server.meta['quota'])
-        server.start(PERSONA,('low',))
+        server.start(PERSONA+'\n'+TASK+GUIDE+'局部图坐标相对于裁剪区域。纯文字复核不能执行交互。',('low',))
         yield Journal(mem),server
 
 
@@ -91,10 +148,22 @@ class Journal:
         self.save(turn=turn)
         return turn
 
-    def begin_action(self, action_id):
+    def remember(self, decision):
+        n = self.data['turn']
+        entries = [dict(key='goal',category='goal',kind='inference',
+                        text=decision['goal'],confidence=1.)]
+        if decision['memory'].strip():
+            entries.append(dict(key=f'view-{n}',category=decision['category'],
+                                kind='inference',text=decision['memory'],
+                                confidence=decision['confidence']))
+        updated = self.data | dict(goal=decision['goal'],last_decision=decision['memory'])
+        self.mem.save(entries,'formal','player',str(n),updated)
+        self.data = updated
+
+    def begin_action(self, action_id, **context):
         if action_id in self.data['actions']:
             raise RuntimeError('action already attempted')
-        self.save(actions=self.data['actions'] | {action_id: 'pending_reobserve'})
+        self.save(actions=self.data['actions'] | {action_id: 'pending_reobserve'}, **context)
 
     def feedback(self, report):
         if self.data['actions'].get(report.action_id) not in ('pending_reobserve','unconfirmed'):
@@ -116,4 +185,7 @@ class Journal:
         self.save(adaptation=self.data['adaptation'] | {key: {'icon':digest,'meaning':meaning}})
 
     def restore_view(self):
-        return {k:self.data[k] for k in ('goal','last_decision','pending','adaptation') if k in self.data}
+        view = {k:self.data[k] for k in ('goal','last_decision','pending','feedback','objective_text') if k in self.data}
+        view['recent'] = [[e['category'],e['kind'],e['text']] for e in
+                          sorted(self.mem.restore()['entries'],key=lambda e:-e['updated'])[:10]]
+        return view

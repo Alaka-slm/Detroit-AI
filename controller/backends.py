@@ -40,16 +40,19 @@ class Simulated:
 class Xbox:
     name = "Xbox 360 / ViGEmBus"
 
-    def __init__(self, output_allowed=lambda: False):
+    def __init__(self, output_allowed=lambda: False, *, _service_owner=False):
         self.pad = None
         self.module = None
         self.output_allowed = output_allowed
+        self._service_owner = _service_owner
 
     @property
     def connected(self):
         return self.pad is not None
 
     def open(self):
+        if not self._service_owner:
+            raise RuntimeError("Only the resident controller service may create an Xbox device")
         import pywintypes
         import win32service
 
@@ -68,10 +71,8 @@ class Xbox:
         self.module = vg
         try:
             self.pad = vg.VX360Gamepad()
-            if not self.output_allowed():
-                raise ValueError("foreground authorization was lost while creating the Xbox device")
-            # ViGEm suppresses the initial all-zero report as a duplicate. Send
-            # one raw axis unit once to replace its boot packet, then center.
+            # ViGEm preserves its boot report until the first changed report.
+            # One of 32767 axis units is below XInput's movement dead zone.
             self.write(State(left=(1 / 32767, 0)))
             self.write(NEUTRAL)
         except Exception:

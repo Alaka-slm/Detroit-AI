@@ -357,7 +357,7 @@ def prepare_opening():
     """Render an independently drafted opening when the game and recorder are idle."""
     import psutil
     from adapt.saves import active
-    from commentary.vivian import Resident, wav
+    from commentary.vivian import Resident, wav, LIVE_OPTIONS, LIVE_THREADS
     from commentary.speech import sentences
     if OPENING.is_file():
         return OPENING
@@ -372,16 +372,23 @@ def prepare_opening():
     if row['model']!='gpt-6.1-terra' or row['effort']!='low':
         raise ValueError('unexpected player model')
     chunks=[]
-    with Resident(8,gentle=True) as voice:
+    lines=[]
+    with Resident(LIVE_THREADS,options=LIVE_OPTIONS,gentle=True) as voice:
         for line in sentences(row['text']):
             speech,_=voice.generate(line)
+            if chunks and (sum(map(len,chunks))+len(speech)+9600*len(chunks))>45*48000 and lines[-1].endswith(('。','！','？')):
+                break
             chunks.append(speech)
+            lines.append(line)
+            if sum(map(len,chunks))>=36*48000 and line.endswith(('。','！','？')):
+                break
     pcm=(b'\0'*(2*24000//5)).join(chunks)
     if not 30<=len(pcm)/48000<=45:
         raise RuntimeError(f'开场白实测 {len(pcm)/48000:.1f} 秒，需要调整稿件')
     tmp=OPENING.with_name('opening-'+uuid4().hex+'.wav')
     wav(tmp,pcm)
     tmp.rename(OPENING)
+    OPENING.with_suffix('.txt').write_text(''.join(lines),encoding='utf8')
     return OPENING
 
 

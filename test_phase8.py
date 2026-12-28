@@ -30,7 +30,7 @@ class Phase8(unittest.TestCase):
                       {'secondary':{'usedPercent':96}},{'primary':{'usedPercent':95}}]:
             with self.assertRaises(Pause):
                 guard(value)
-        guard(quota({'ordinaryUsageAllowed':True,'rateLimits':{'primary':{'usedPercent':20}}}))
+        guard(quota({'ordinaryUsageAllowed':True,'rateLimits':{'primary':{'usedPercent':20},'secondary':{'usedPercent':20}}}))
 
     def test_invalid(self):
         data=dict(action='B',goal='查找',memory='猜想',commentary='')

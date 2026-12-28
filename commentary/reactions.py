@@ -38,6 +38,28 @@ def records():
             yield f'{kind}-{index}', kind, text
 
 
+def cached_pcm(text, folder=CACHE):
+    """Read only a clip whose words match the current commentary exactly."""
+    key=next((key for key,_,line in records() if line==text.strip()),None)
+    if key is None:
+        return None
+    try:
+        path=folder/(key+'.wav')
+        if not 44<=path.stat().st_size<=RATE*2*5+1024:
+            return None
+        data=path.read_bytes()
+        row=json.loads((folder/'manifest.json').read_text(encoding='utf8'))[key]
+        if (row['text'],row['voice'],row['sha256'])!=(text.strip(),'Vivian',hashlib.sha256(data).hexdigest()):
+            return None
+        import io
+        with wave.open(io.BytesIO(data)) as f:
+            if (f.getframerate(),f.getsampwidth(),f.getnchannels())==(RATE,2,1):
+                return f.readframes(f.getnframes())
+    except (OSError,ValueError,KeyError,wave.Error):
+        return None
+    return None
+
+
 def load_bank(folder=CACHE):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf8'))
     bank = {}

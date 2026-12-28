@@ -1,4 +1,4 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-".venv\Scripts\python.exe" -X utf8 -m play.formal
+start "" "%~dp0.venv\Scripts\pythonw.exe" -X utf8 -m play.formal --phase9

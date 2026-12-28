@@ -15,7 +15,9 @@ import tkinter as tk
 import uuid
 
 from .actions import NEUTRAL, parse_action
-from .backends import Xbox, XBOX_MASKS
+from .backends import XBOX_MASKS
+from .resident_client import ResidentXbox
+from .pad_service import status as service_status, xinput
 from .engine import Engine
 from .runtime import WindowTarget, emergency, run_worker, user32
 
@@ -67,31 +69,20 @@ def values(packet):
     return tuple(packet[k] for k in AXES)
 
 
-class AuditedXbox(Xbox):
-    def __init__(self, reader, output_allowed):
-        super().__init__(output_allowed)
+class AuditedXbox(ResidentXbox):
+    def __init__(self, reader, output_allowed, *, hwnd, fixture=None):
+        super().__init__(output_allowed,hwnd=hwnd,fixture=fixture)
         self.reader = reader
         self.cleanup = None
 
     def close(self):
         if not self.connected:
             return
-        cleanup = {"neutral_observed": False, "detached": False}
-        slot = self.reader.slot
-        started = time.perf_counter_ns()
+        slot = self.slot
         super().close()
-        if slot is not None:
-            def watch(packet):
-                if packet["slot"] != slot or packet["read_ns"] < started:
-                    return False
-                if not packet["code"] and values(packet) == ZERO:
-                    cleanup.update(neutral_observed=True, neutral_read_ns=packet["read_ns"])
-                return packet["code"] == 1167
-
-            packet = self.reader.expect(watch, timeout=3)
-            cleanup.update(detached=True, detached_read_ns=packet["read_ns"])
-            self.reader.slot = None
-        self.cleanup = cleanup
+        code, values_now = xinput()(slot)
+        self.cleanup = {"neutral_observed": code==0 and values_now==ZERO,
+                        "detached": code==1167, "lease_released": True}
 
 
 class Harness:
@@ -110,7 +101,8 @@ class Harness:
             if not user32.SetPropW(handle, token, 1):
                 raise RuntimeError("could not identify test window")
         self.target = WindowTarget(hwnd, receiver, os.getpid(), token)
-        self.backend = AuditedXbox(reader, lambda: self.target.foreground() and not emergency())
+        self.backend = AuditedXbox(reader, lambda: self.target.foreground() and not emergency(),
+                                   hwnd=hwnd,fixture=token)
         self.engine = Engine(self.backend, self.target.foreground, emergency)
         self.counter = 0
 
@@ -126,28 +118,12 @@ class Harness:
             time.sleep(.005)
         self.backend.cleanup = None
         self.engine.arm()
-        packet = self.reader.expect(lambda p: not p["code"], timeout=.25)
-        self.reader.slot = packet["slot"]
-        neutral = values(packet) == ZERO
+        self.reader.slot = self.backend.slot
+        neutral = xinput()(self.reader.slot)==(0,ZERO)
         if not neutral:
-            emit(event="attach_transient", packet=packet)
-            if not diagnostic:
-                deadline = time.perf_counter() + .8
-                while time.perf_counter() < deadline:
-                    self.cycle()
-                    if not self.engine.armed:
-                        raise AssertionError(self.engine.reason)
-                    self.backend.write(NEUTRAL)
-                    observed = self.reader.next(.008)
-                    if observed and observed["slot"] == self.reader.slot and not observed["code"] and (
-                        values(observed) == ZERO
-                    ):
-                        neutral = True
-                        break
-                else:
-                    raise AssertionError("repeated neutral writes did not clear the initial XInput state")
+            raise AssertionError("resident controller did not start neutral")
         self.engine.beat(time.perf_counter())
-        emit(event="device_attached", slot=packet["slot"], neutral=neutral)
+        emit(event="lease_acquired", slot=self.reader.slot, neutral=neutral)
 
     def command(self, steps, ttl=2000):
         self.counter += 1
@@ -273,7 +249,7 @@ class Harness:
             if other is not None:
                 other.destroy()
         assert self.engine.reason == reason and not self.engine.armed, self.engine.reason
-        assert self.backend.cleanup and all(self.backend.cleanup[k] for k in ("neutral_observed", "detached")), (
+        assert self.backend.cleanup and self.backend.cleanup["neutral_observed"] and not self.backend.cleanup["detached"], (
             reason, self.backend.cleanup)
         try:
             self.command([hold(20, buttons=["B"])])
@@ -297,8 +273,8 @@ class Harness:
         if self.engine.armed:
             self.engine.stop("manual_window_expired")
         assert self.engine.reason == "F12", self.engine.reason
-        assert self.backend.cleanup and self.backend.cleanup["detached"]
-        emit(event="safe_stop", reason="F12", **self.backend.cleanup)
+        assert not service_status()["connected"]
+        emit(event="safe_stop", reason="F12", physical_device_detached=True)
 
     def wait_to_start_f12(self):
         chosen = False
@@ -320,7 +296,7 @@ class Harness:
         button.destroy()
 
     def hard_exit(self):
-        """Terminate only the dedicated output worker while its real device is active."""
+        """Terminate the dedicated client worker while the resident device is active."""
         self.label.set("专用工作进程异常退出测试")
         self.root.focus_force()
         deadline = time.perf_counter() + 30
@@ -351,22 +327,29 @@ class Harness:
             assert ready.is_set()
             commands.put(("arm", 1, time.perf_counter()))
             deadline = time.perf_counter()+4
-            connected_slot = None
+            base_status = service_status()
+            connected_slot = base_status["slot"]
             sent = False
             while time.perf_counter() < deadline:
                 pump()
+                if not sent:
+                    while True:
+                        try:
+                            info=feedback.get_nowait()
+                        except Empty:
+                            break
+                        if info["armed"]:
+                            now = time.time_ns() // 1_000_000
+                            commands.put(("action", dict(
+                                type="action", id="hard-exit", issued_ms=now, expires_ms=now+3000,
+                                steps=[hold(2000, buttons=["A"], lt=1,
+                                            left={"angle": 0, "strength": .8})]), time.perf_counter()))
+                            sent = True
+                            break
                 packet = self.reader.next(.006)
-                if packet and not packet["code"]:
-                    connected_slot = packet["slot"]
-                    if not sent and values(packet) == ZERO:
-                        now = time.time_ns() // 1_000_000
-                        commands.put(("action", dict(
-                            type="action", id="hard-exit", issued_ms=now, expires_ms=now+3000,
-                            steps=[hold(2000, buttons=["A"], lt=1,
-                                        left={"angle": 0, "strength": .8})]), time.perf_counter()))
-                        sent = True
-                    elif sent and packet["buttons"] == 0x1000 and packet["lt"] == 255 and packet["lx"] > 0:
-                        break
+                if (packet and not packet["code"] and packet["slot"]==connected_slot
+                        and sent and packet["buttons"] == 0x1000 and packet["lt"] == 255 and packet["lx"] > 0):
+                    break
             else:
                 raise AssertionError("production worker did not produce the active XInput report")
             assert connected_slot is not None
@@ -374,11 +357,13 @@ class Harness:
             worker.terminate()
             worker.join(timeout=3)
             assert not worker.is_alive() and not stopped.is_set()
-            detached = self.reader.expect(lambda p: p["slot"] == connected_slot
-                                          and p["code"] == 1167 and p["read_ns"] >= started, timeout=3)
-            emit(event="hard_exit", detached=True,
-                 disconnect_observed_ms=(detached["read_ns"]-started)/1_000_000,
-                 neutral_before_exit="not asserted: process was forcibly terminated")
+            neutral = self.reader.expect(lambda p: p["slot"] == connected_slot
+                                         and p["code"]==0 and values(p)==ZERO
+                                         and p["read_ns"] >= started, timeout=3)
+            final=service_status()
+            assert final["service_id"]==base_status["service_id"] and final["connected"]
+            emit(event="hard_exit", detached=False,
+                 neutral_observed_ms=(neutral["read_ns"]-started)/1_000_000)
         finally:
             safety.value = 2
             if worker.is_alive():
@@ -400,16 +385,20 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--f12", action="store_true", help="wait for a physical F12 press")
     modes.add_argument("--diagnose", action="store_true", help="record raw packets without asserting their values")
-    modes.add_argument("--hard-exit", action="store_true", help="check disconnection when output worker is terminated")
+    modes.add_argument("--hard-exit", action="store_true", help="verify neutral and still connected when worker exits")
     modes.add_argument("--stops", action="store_true", help="run the automated stop cases only")
     args = parser.parse_args()
+    service = service_status()
+    if not service["connected"] or service["inhibited"] or service["lease"]:
+        raise RuntimeError("an unlocked idle resident controller is required")
     reader = Reader()
     root = None
     test = None
     try:
         baseline = [reader.expect(lambda p: True) for _ in range(4)]
-        if {p["slot"] for p in baseline} != set(range(4)) or any(p["code"] != 1167 for p in baseline):
-            raise RuntimeError("isolated acceptance requires all four XInput slots vacant")
+        if ({p["slot"] for p in baseline if p["code"]==0}!={service["slot"]}
+                or any(values(p)!=ZERO for p in baseline)):
+            raise RuntimeError("expected only the resident neutral device")
         root = tk.Tk()
         test = Harness(root, reader)
         if args.hard_exit:

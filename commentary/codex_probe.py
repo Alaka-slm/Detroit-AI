@@ -20,7 +20,8 @@ def subscription_environment():
     cli = shutil.which("codex")
     if not cli:
         raise RuntimeError("Codex CLI unavailable")
-    auth = subprocess.run([cli,"login","status"], capture_output=True, env=env, timeout=15)
+    auth = subprocess.run([cli,"login","status"], capture_output=True, env=env, timeout=15,
+                          creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     if auth.returncode or b"Logged in using ChatGPT" not in auth.stdout + auth.stderr:
         raise RuntimeError("ChatGPT subscription login could not be verified")
     return cli, env
